@@ -1,0 +1,1152 @@
+"""Native GTK4 + Libadwaita Desktop GUI for the RP2040 ITE EC KBS/EPP Programmer.
+
+Runs directly on system Python 3 with PyGObject (GTK4 + Adwaita) and zero pip packages.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+from .dbgr import ChipInfo, IteDbgr  # noqa: E402
+from .pinmap import (  # noqa: E402
+    MAX_GPIO,
+    REQUIRED_SIGNALS,
+    SIGNAL_DEFS,
+    SIGNAL_NAMES,
+    PinMap,
+)
+from .protocol import DeviceInfo, Rp2040Client, list_serial_devices  # noqa: E402
+
+CONFIG_DIR = Path.home() / ".config" / "ite_programmer"
+STATE_FILE = CONFIG_DIR / "state.json"
+
+FLASH_SIZES: List[Tuple[str, int]] = [
+    ("Auto (from Chip ID)", 0),
+    ("64 KiB", 64 * 1024),
+    ("128 KiB", 128 * 1024),
+    ("192 KiB", 192 * 1024),
+    ("256 KiB", 256 * 1024),
+    ("512 KiB", 512 * 1024),
+    ("1 MiB", 1024 * 1024),
+    ("2 MiB", 2 * 1024 * 1024),
+    ("4 MiB", 4 * 1024 * 1024),
+    ("8 MiB", 8 * 1024 * 1024),
+    ("16 MiB", 16 * 1024 * 1024),
+]
+
+ERASE_MODES: List[Tuple[str, str]] = [
+    ("Smart 1 KiB Sector Erase (0xD7 — ITE e-flash)", "sector_1k"),
+    ("Smart 4 KiB Sector Erase (0x20 — Standard SPI)", "sector_4k"),
+    ("Full Chip Erase (0x60)", "chip_60"),
+    ("Full Chip Erase (0xC7)", "chip_c7"),
+]
+
+PROG_MODES: List[Tuple[str, str]] = [
+    ("Auto (AAI 0xAD for e-flash, Page 0x02 for ext SPI)", "auto"),
+    ("AAI Word Program (0xAD)", "aai"),
+    ("Page Program (0x02)", "page"),
+]
+
+TARGET_MODES: List[Tuple[str, bool]] = [
+    ("Internal e-flash (0x7FFF_FExx)", False),
+    ("External SPI Flash (0xFFFF_FExx)", True),
+]
+
+CUSTOM_CSS = b"""
+.badge-ok {
+    background-color: rgba(34, 197, 94, 0.18);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    border-radius: 5px;
+    padding: 3px 6px;
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: 600;
+}
+.badge-missing {
+    background-color: rgba(239, 68, 68, 0.18);
+    color: #f87171;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    border-radius: 5px;
+    padding: 3px 6px;
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: 600;
+}
+.badge-opt {
+    background-color: rgba(245, 158, 11, 0.18);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 5px;
+    padding: 3px 6px;
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: 600;
+}
+.pill-connected {
+    background-color: rgba(34, 197, 94, 0.20);
+    color: #4ade80;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-weight: 700;
+}
+.pill-disconnected {
+    background-color: rgba(239, 68, 68, 0.20);
+    color: #f87171;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-weight: 700;
+}
+.mono {
+    font-family: monospace;
+}
+.card-box {
+    background-color: alpha(@window_fg_color, 0.04);
+    border: 1px solid alpha(@window_fg_color, 0.12);
+    border-radius: 10px;
+    padding: 12px;
+}
+.section-title {
+    font-weight: 700;
+    font-size: 14px;
+}
+.dim-note {
+    opacity: 0.75;
+    font-size: 12px;
+}
+textview.logview {
+    font-family: monospace;
+    font-size: 12px;
+}
+"""
+
+
+class MainWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app)
+        self.set_title("ITE EC KBS/EPP Programmer (RP2040)")
+        self.set_default_size(1180, 780)
+
+        self.client: Optional[Rp2040Client] = None
+        self._busy = False
+        self._cancel_event = threading.Event()
+        self.last_chip: Optional[ChipInfo] = None
+        self.selected_firmware_path: Optional[Path] = None
+        self.current_profile_path: Optional[Path] = None
+        self._updating_dropdowns = False
+
+        self._ports: List[DeviceInfo] = []
+        self._signal_choices: List[Tuple[str, str]] = [("Unassigned", "")] + [
+            (f"{sig} — {desc}", sig) for sig, desc, _req in SIGNAL_DEFS
+        ]
+        self._signal_index_by_code: Dict[str, int] = {
+            code: idx for idx, (_label, code) in enumerate(self._signal_choices)
+        }
+
+        self.gpio_dropdowns: Dict[int, Gtk.DropDown] = {}
+        self.gpio_rows: Dict[int, Gtk.Widget] = {}
+        self.signal_badges: Dict[str, Gtk.Label] = {}
+
+        self._build_ui()
+        self._refresh_ports()
+        self._restore_last_state()
+        self._update_pinmap_status()
+        self._update_controls()
+
+        self.connect("close-request", self._on_close_request)
+
+    # --- UI Construction ---
+
+    def _build_ui(self) -> None:
+        toolbar_view = Adw.ToolbarView()
+        self.set_content(toolbar_view)
+
+        header = Adw.HeaderBar()
+        title_w = Adw.WindowTitle(
+            title="ITE EC KBS/EPP Programmer",
+            subtitle="RP2040 IEEE-1284 EPP / DBGR Flasher",
+        )
+        header.set_title_widget(title_w)
+
+        self.conn_pill = Gtk.Label(label="Disconnected")
+        self.conn_pill.add_css_class("pill-disconnected")
+        header.pack_end(self.conn_pill)
+        toolbar_view.add_top_bar(header)
+
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root_box.set_margin_top(10)
+        root_box.set_margin_bottom(10)
+        root_box.set_margin_start(12)
+        root_box.set_margin_end(12)
+        toolbar_view.set_content(root_box)
+
+        root_box.append(self._build_connection_bar())
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_vexpand(True)
+        paned.set_position(520)
+        paned.set_start_child(self._build_pinmap_panel())
+        paned.set_end_child(self._build_operations_panel())
+        paned.set_resize_start_child(True)
+        paned.set_resize_end_child(True)
+        paned.set_shrink_start_child(False)
+        paned.set_shrink_end_child(False)
+        root_box.append(paned)
+
+    def _build_connection_bar(self) -> Gtk.Widget:
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        card.add_css_class("card-box")
+
+        lbl = Gtk.Label(label="Serial Port:")
+        lbl.add_css_class("section-title")
+        card.append(lbl)
+
+        self.port_model = Gtk.StringList()
+        self.port_dropdown = Gtk.DropDown(model=self.port_model)
+        self.port_dropdown.set_hexpand(True)
+        card.append(self.port_dropdown)
+
+        self.refresh_btn = Gtk.Button(label="Refresh")
+        self.refresh_btn.connect("clicked", lambda _b: self._refresh_ports())
+        card.append(self.refresh_btn)
+
+        self.connect_btn = Gtk.Button(label="Connect")
+        self.connect_btn.add_css_class("suggested-action")
+        self.connect_btn.connect("clicked", lambda _b: self._toggle_connect())
+        card.append(self.connect_btn)
+
+        self.bootsel_btn = Gtk.Button(label="RP2040 BOOTSEL")
+        self.bootsel_btn.set_tooltip_text("Reboot RP2040 into USB BOOTSEL mode for firmware updates")
+        self.bootsel_btn.connect("clicked", lambda _b: self._enter_bootsel())
+        card.append(self.bootsel_btn)
+
+        return card
+
+    def _build_pinmap_panel(self) -> Gtk.Widget:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add_css_class("card-box")
+        card.set_margin_end(6)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title = Gtk.Label(label="GPIO Pin Mapping (RP2040 → ITE KBS)")
+        title.add_css_class("section-title")
+        title.set_halign(Gtk.Align.START)
+        title.set_hexpand(True)
+        hdr.append(title)
+
+        self.show_all_chk = Gtk.CheckButton(label="Show GP0–GP29")
+        self.show_all_chk.set_tooltip_text("Unchecked shows GP1–GP15; checked shows all GP0–GP29")
+        self.show_all_chk.connect("toggled", lambda _c: self._update_gpio_visibility())
+        hdr.append(self.show_all_chk)
+        card.append(hdr)
+
+        prof_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.load_prof_btn = Gtk.Button(label="Load Profile…")
+        self.load_prof_btn.connect("clicked", lambda _b: self._load_profile())
+        prof_row.append(self.load_prof_btn)
+
+        self.save_prof_btn = Gtk.Button(label="Save Profile…")
+        self.save_prof_btn.connect("clicked", lambda _b: self._save_profile())
+        prof_row.append(self.save_prof_btn)
+
+        self.clear_prof_btn = Gtk.Button(label="Clear All")
+        self.clear_prof_btn.connect("clicked", lambda _b: self._clear_pinmap())
+        prof_row.append(self.clear_prof_btn)
+
+        self.profile_lbl = Gtk.Label(label="Profile: (unsaved)")
+        self.profile_lbl.add_css_class("dim-note")
+        self.profile_lbl.set_halign(Gtk.Align.END)
+        self.profile_lbl.set_hexpand(True)
+        prof_row.append(self.profile_lbl)
+        card.append(prof_row)
+
+        # Scrollable GPIO -> Signal selector rows
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        labels = [lbl for lbl, _code in self._signal_choices]
+
+        for gpio in range(0, MAX_GPIO + 1):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            glbl = Gtk.Label(label=f"GPIO {gpio:2d}")
+            glbl.add_css_class("mono")
+            glbl.set_width_chars(8)
+            glbl.set_xalign(0.0)
+            row.append(glbl)
+
+            dd = Gtk.DropDown.new_from_strings(labels)
+            dd.set_hexpand(True)
+            dd.connect("notify::selected", self._on_gpio_dropdown_changed, gpio)
+            row.append(dd)
+
+            self.gpio_dropdowns[gpio] = dd
+            self.gpio_rows[gpio] = row
+            list_box.append(row)
+
+        scroll.set_child(list_box)
+        card.append(scroll)
+        self._update_gpio_visibility()
+
+        # Live 15-signal status checklist
+        sig_grid = Gtk.Grid(column_spacing=4, row_spacing=4)
+        sig_grid.set_column_homogeneous(True)
+        for idx, (sig, desc, req) in enumerate(SIGNAL_DEFS):
+            badge = Gtk.Label(label=sig)
+            badge.set_tooltip_text(f"{sig}: {desc} ({'required' if req else 'optional/strap'})")
+            self.signal_badges[sig] = badge
+            sig_grid.attach(badge, idx % 5, idx // 5, 1, 1)
+        card.append(sig_grid)
+
+        self.pinmap_status_lbl = Gtk.Label(label="")
+        self.pinmap_status_lbl.add_css_class("dim-note")
+        self.pinmap_status_lbl.set_wrap(True)
+        self.pinmap_status_lbl.set_xalign(0.0)
+        card.append(self.pinmap_status_lbl)
+
+        # Timing settings
+        timing_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        timing_row.append(Gtk.Label(label="Setup delay (µs):"))
+        self.delay_spin = Gtk.SpinButton.new_with_range(0, 50, 1)
+        self.delay_spin.set_value(1)
+        timing_row.append(self.delay_spin)
+
+        timing_row.append(Gtk.Label(label="nWait timeout (ms):"))
+        self.timeout_spin = Gtk.SpinButton.new_with_range(5, 2000, 5)
+        self.timeout_spin.set_value(50)
+        timing_row.append(self.timeout_spin)
+        card.append(timing_row)
+
+        # Arm / Release / Inspect buttons
+        arm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.arm_btn = Gtk.Button(label="Apply & Arm ISP Pins")
+        self.arm_btn.add_css_class("suggested-action")
+        self.arm_btn.set_tooltip_text(
+            "Configure RP2040 GPIOs and assert KSI4=0, KSI5=0, KSI0..3=1 before powering target"
+        )
+        self.arm_btn.connect("clicked", lambda _b: self._arm_pins())
+        arm_row.append(self.arm_btn)
+
+        self.release_btn = Gtk.Button(label="Release (Hi-Z)")
+        self.release_btn.connect("clicked", lambda _b: self._release_pins())
+        arm_row.append(self.release_btn)
+
+        self.inspect_btn = Gtk.Button(label="Read Pin Levels")
+        self.inspect_btn.connect("clicked", lambda _b: self._inspect_pins())
+        arm_row.append(self.inspect_btn)
+        card.append(arm_row)
+
+        return card
+
+    def _build_operations_panel(self) -> Gtk.Widget:
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        col.set_margin_start(6)
+
+        # 1. Target Identification card
+        id_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        id_card.add_css_class("card-box")
+
+        id_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        id_title = Gtk.Label(label="Target ITE Embedded Controller")
+        id_title.add_css_class("section-title")
+        id_title.set_halign(Gtk.Align.START)
+        id_title.set_hexpand(True)
+        id_hdr.append(id_title)
+
+        self.probe_btn = Gtk.Button(label="Probe / Identify Chip")
+        self.probe_btn.add_css_class("suggested-action")
+        self.probe_btn.connect("clicked", lambda _b: self._probe_chip())
+        id_hdr.append(self.probe_btn)
+
+        self.pulse_init_btn = Gtk.Button(label="Pulse nInit")
+        self.pulse_init_btn.set_tooltip_text("Pulse KSI2/INIT# low for 10 µs")
+        self.pulse_init_btn.connect("clicked", lambda _b: self._pulse_init())
+        id_hdr.append(self.pulse_init_btn)
+        id_card.append(id_hdr)
+
+        info_grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        self.chip_id_lbl = Gtk.Label(label="—", xalign=0.0)
+        self.chip_ver_lbl = Gtk.Label(label="—", xalign=0.0)
+        self.jedec_lbl = Gtk.Label(label="—", xalign=0.0)
+        for r, (k, w) in enumerate(
+            [
+                ("Detected EC:", self.chip_id_lbl),
+                ("Version / Size:", self.chip_ver_lbl),
+                ("Flash JEDEC ID:", self.jedec_lbl),
+            ]
+        ):
+            kl = Gtk.Label(label=k, xalign=0.0)
+            kl.add_css_class("dim-note")
+            w.add_css_class("mono")
+            w.set_hexpand(True)
+            info_grid.attach(kl, 0, r, 1, 1)
+            info_grid.attach(w, 1, r, 1, 1)
+        id_card.append(info_grid)
+        col.append(id_card)
+
+        # 2. Flash Operations card
+        op_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        op_card.add_css_class("card-box")
+
+        op_title = Gtk.Label(label="Firmware Dump & Upload", xalign=0.0)
+        op_title.add_css_class("section-title")
+        op_card.append(op_title)
+
+        cfg_grid = Gtk.Grid(column_spacing=10, row_spacing=6)
+        self.target_dd = Gtk.DropDown.new_from_strings([t[0] for t in TARGET_MODES])
+        self.size_dd = Gtk.DropDown.new_from_strings([s[0] for s in FLASH_SIZES])
+        self.erase_dd = Gtk.DropDown.new_from_strings([e[0] for e in ERASE_MODES])
+        self.prog_dd = Gtk.DropDown.new_from_strings([p[0] for p in PROG_MODES])
+
+        for r, (label, dd) in enumerate(
+            [
+                ("Flash Target:", self.target_dd),
+                ("Dump Size:", self.size_dd),
+                ("Erase Mode:", self.erase_dd),
+                ("Program Mode:", self.prog_dd),
+            ]
+        ):
+            kl = Gtk.Label(label=label, xalign=0.0)
+            dd.set_hexpand(True)
+            cfg_grid.attach(kl, 0, r, 1, 1)
+            cfg_grid.attach(dd, 1, r, 1, 1)
+        op_card.append(cfg_grid)
+
+        # Firmware file picker row
+        fw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.fw_lbl = Gtk.Label(label="No firmware file selected", xalign=0.0)
+        self.fw_lbl.add_css_class("mono")
+        self.fw_lbl.add_css_class("dim-note")
+        self.fw_lbl.set_hexpand(True)
+        self.fw_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        fw_row.append(self.fw_lbl)
+
+        self.choose_fw_btn = Gtk.Button(label="Choose Firmware…")
+        self.choose_fw_btn.connect("clicked", lambda _b: self._choose_firmware())
+        fw_row.append(self.choose_fw_btn)
+        op_card.append(fw_row)
+
+        opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        self.verify_chk = Gtk.CheckButton(label="Verify after upload")
+        self.verify_chk.set_active(True)
+        opts_row.append(self.verify_chk)
+
+        self.backup_chk = Gtk.CheckButton(label="Auto-backup existing flash before upload")
+        self.backup_chk.set_active(True)
+        opts_row.append(self.backup_chk)
+        op_card.append(opts_row)
+
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.dump_btn = Gtk.Button(label="Dump Existing Firmware…")
+        self.dump_btn.add_css_class("suggested-action")
+        self.dump_btn.connect("clicked", lambda _b: self._dump_firmware())
+        act_row.append(self.dump_btn)
+
+        self.flash_btn = Gtk.Button(label="Upload Fresh Firmware")
+        self.flash_btn.add_css_class("destructive-action")
+        self.flash_btn.connect("clicked", lambda _b: self._flash_firmware())
+        act_row.append(self.flash_btn)
+
+        self.cancel_btn = Gtk.Button(label="Cancel")
+        self.cancel_btn.connect("clicked", lambda _b: self._cancel_operation())
+        act_row.append(self.cancel_btn)
+        op_card.append(act_row)
+
+        self.progress_lbl = Gtk.Label(label="Idle", xalign=0.0)
+        self.progress_lbl.add_css_class("dim-note")
+        op_card.append(self.progress_lbl)
+
+        self.progress_bar = Gtk.ProgressBar()
+        self.progress_bar.set_show_text(True)
+        self.progress_bar.set_fraction(0.0)
+        self.progress_bar.set_text("0%")
+        op_card.append(self.progress_bar)
+        col.append(op_card)
+
+        # 3. Log card
+        log_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        log_card.add_css_class("card-box")
+        log_card.set_vexpand(True)
+
+        log_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lt = Gtk.Label(label="Activity Log", xalign=0.0)
+        lt.add_css_class("section-title")
+        lt.set_hexpand(True)
+        log_hdr.append(lt)
+
+        clr_log = Gtk.Button(label="Clear")
+        clr_log.connect("clicked", lambda _b: self.log_buf.set_text(""))
+        log_hdr.append(clr_log)
+        log_card.append(log_hdr)
+
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_vexpand(True)
+        self.log_view = Gtk.TextView()
+        self.log_view.set_editable(False)
+        self.log_view.set_cursor_visible(False)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.log_view.add_css_class("logview")
+        self.log_buf = self.log_view.get_buffer()
+        log_scroll.set_child(self.log_view)
+        log_card.append(log_scroll)
+        col.append(log_card)
+
+        return col
+
+    # --- Dialog & Logging Helpers ---
+
+    def _log(self, msg: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        end_iter = self.log_buf.get_end_iter()
+        self.log_buf.insert(end_iter, f"[{ts}] {msg}\n")
+        mark = self.log_buf.create_mark(None, self.log_buf.get_end_iter(), False)
+        self.log_view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
+
+    def _show_alert(self, heading: str, body: str) -> None:
+        dlg = Adw.AlertDialog(heading=heading, body=body)
+        dlg.add_response("ok", "OK")
+        dlg.set_default_response("ok")
+        dlg.present(self)
+
+    def _show_confirm(self, heading: str, body: str, ok_label: str, on_confirm: Callable[[], None], destructive: bool = False) -> None:
+        dlg = Adw.AlertDialog(heading=heading, body=body)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", ok_label)
+        if destructive:
+            dlg.set_response_appearance("ok", Adw.ResponseAppearance.DESTRUCTIVE)
+        else:
+            dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def _cb(d, res):
+            if d.choose_finish(res) == "ok":
+                on_confirm()
+
+        dlg.choose(self, None, _cb)
+
+    # --- State Persistence ---
+
+    def _save_last_state(self) -> None:
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            STATE_FILE.write_text(
+                json.dumps(
+                    {"last_profile": str(self.current_profile_path) if self.current_profile_path else None},
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _restore_last_state(self) -> None:
+        if not STATE_FILE.exists():
+            return
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            prof = data.get("last_profile")
+            if prof and Path(prof).exists():
+                self._apply_pinmap_to_ui(PinMap.load_json(prof), Path(prof))
+                self._log(f"Loaded last profile: {prof}")
+        except Exception as exc:
+            self._log(f"Could not restore last profile: {exc}")
+
+    # --- Pin Mapping Logic ---
+
+    def _update_gpio_visibility(self) -> None:
+        show_all = self.show_all_chk.get_active()
+        for gpio, row in self.gpio_rows.items():
+            assigned = self.gpio_dropdowns[gpio].get_selected() != 0
+            row.set_visible(show_all or (1 <= gpio <= 15) or assigned)
+
+    def _on_gpio_dropdown_changed(self, dd: Gtk.DropDown, _pspec, changed_gpio: int) -> None:
+        if self._updating_dropdowns:
+            return
+        sel = dd.get_selected()
+        if sel > 0:
+            self._updating_dropdowns = True
+            try:
+                for g, other_dd in self.gpio_dropdowns.items():
+                    if g != changed_gpio and other_dd.get_selected() == sel:
+                        other_dd.set_selected(0)
+            finally:
+                self._updating_dropdowns = False
+        self._update_pinmap_status()
+        self._update_controls()
+
+    def _build_pinmap_from_ui(self) -> PinMap:
+        g2s: Dict[int, str] = {}
+        for gpio, dd in self.gpio_dropdowns.items():
+            idx = dd.get_selected()
+            if 0 < idx < len(self._signal_choices):
+                g2s[gpio] = self._signal_choices[idx][1]
+        return PinMap.from_gpio_to_signal(
+            g2s,
+            name=self.current_profile_path.stem if self.current_profile_path else "",
+            delay_us=int(self.delay_spin.get_value()),
+            timeout_ms=int(self.timeout_spin.get_value()),
+        )
+
+    def _apply_pinmap_to_ui(self, pm: PinMap, path: Optional[Path] = None) -> None:
+        self._updating_dropdowns = True
+        try:
+            g2s = pm.to_gpio_to_signal()
+            for gpio, dd in self.gpio_dropdowns.items():
+                sig = g2s.get(gpio, "")
+                dd.set_selected(self._signal_index_by_code.get(sig, 0))
+            self.delay_spin.set_value(pm.delay_us)
+            self.timeout_spin.set_value(pm.timeout_ms)
+        finally:
+            self._updating_dropdowns = False
+
+        self.current_profile_path = path
+        self.profile_lbl.set_label(f"Profile: {path.name}" if path else "Profile: (unsaved)")
+        self._update_gpio_visibility()
+        self._update_pinmap_status()
+        self._update_controls()
+
+    def _update_pinmap_status(self) -> bool:
+        try:
+            pm = self._build_pinmap_from_ui()
+            errs = pm.validate()
+        except ValueError as exc:
+            pm = PinMap.empty()
+            errs = [str(exc)]
+
+        for sig, badge in self.signal_badges.items():
+            for cls in ("badge-ok", "badge-missing", "badge-opt"):
+                badge.remove_css_class(cls)
+            if sig in pm.signal_to_gpio:
+                badge.set_label(f"{sig}: GP{pm.signal_to_gpio[sig]}")
+                badge.add_css_class("badge-ok")
+            elif sig in REQUIRED_SIGNALS:
+                badge.set_label(f"{sig}: —")
+                badge.add_css_class("badge-missing")
+            else:
+                badge.set_label(f"{sig}: ext")
+                badge.add_css_class("badge-opt")
+
+        if errs:
+            extra = f" (+{len(errs) - 1} more)" if len(errs) > 1 else ""
+            self.pinmap_status_lbl.set_label(f"Missing/invalid: {errs[0]}{extra}")
+            return False
+
+        opt_missing = [s for s in ("KSI2", "KSI4", "KSI5") if s not in pm.signal_to_gpio]
+        if opt_missing:
+            self.pinmap_status_lbl.set_label(
+                f"Valid (note: {', '.join(opt_missing)} unassigned — assuming external pull-up/pull-down)"
+            )
+        else:
+            self.pinmap_status_lbl.set_label("All 15 ITE KBS/EPP signals assigned.")
+        return True
+
+    def _clear_pinmap(self) -> None:
+        self._apply_pinmap_to_ui(PinMap.empty(), None)
+        self._log("Cleared all GPIO pin assignments.")
+
+    def _load_profile(self) -> None:
+        dlg = Gtk.FileDialog(title="Load GPIO Pinmap Profile")
+        filt = Gtk.FileFilter()
+        filt.set_name("JSON Profiles (*.json)")
+        filt.add_pattern("*.json")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(filt)
+        dlg.set_filters(store)
+
+        def _done(d, res):
+            try:
+                gfile = d.open_finish(res)
+            except GLib.Error:
+                return
+            if not gfile or not gfile.get_path():
+                return
+            try:
+                p = Path(gfile.get_path())
+                pm = PinMap.load_json(p)
+                self._apply_pinmap_to_ui(pm, p)
+                self._save_last_state()
+                self._log(f"Loaded pinmap profile: {p}")
+            except Exception as exc:
+                self._show_alert("Failed to Load Profile", str(exc))
+
+        dlg.open(self, None, _done)
+
+    def _save_profile(self) -> None:
+        dlg = Gtk.FileDialog(title="Save GPIO Pinmap Profile")
+        dlg.set_initial_name(self.current_profile_path.name if self.current_profile_path else "pinmap.json")
+
+        def _done(d, res):
+            try:
+                gfile = d.save_finish(res)
+            except GLib.Error:
+                return
+            if not gfile or not gfile.get_path():
+                return
+            try:
+                p = Path(gfile.get_path())
+                if p.suffix.lower() != ".json":
+                    p = p.with_suffix(".json")
+                pm = self._build_pinmap_from_ui()
+                pm.name = p.stem
+                pm.save_json(p)
+                self.current_profile_path = p
+                self.profile_lbl.set_label(f"Profile: {p.name}")
+                self._save_last_state()
+                self._log(f"Saved pinmap profile: {p}")
+            except Exception as exc:
+                self._show_alert("Failed to Save Profile", str(exc))
+
+        dlg.save(self, None, _done)
+
+    # --- Serial Connection ---
+
+    def _refresh_ports(self) -> None:
+        prev_port = self._selected_port()
+        self._ports = list_serial_devices()
+        self.port_model.splice(0, self.port_model.get_n_items(), [])
+        sel_idx = 0
+        for idx, d in enumerate(self._ports):
+            star = "★ " if d.is_ite_programmer else ""
+            self.port_model.append(f"{star}{d.port} — {d.description}")
+            if prev_port and d.port == prev_port:
+                sel_idx = idx
+        if self._ports:
+            self.port_dropdown.set_selected(sel_idx)
+
+    def _selected_port(self) -> Optional[str]:
+        idx = self.port_dropdown.get_selected()
+        if 0 <= idx < len(self._ports):
+            return self._ports[idx].port
+        return None
+
+    def _toggle_connect(self) -> None:
+        if self.client is not None:
+            self._disconnect()
+            return
+        port = self._selected_port()
+        if not port:
+            self._show_alert("No Serial Port", "No serial port detected. Plug in the RP2040 and click Refresh.")
+            return
+        try:
+            client = Rp2040Client(port)
+            info = client.ping()
+            self.client = client
+            self.conn_pill.set_label(f"Connected ({info.firmware_id})")
+            self.conn_pill.remove_css_class("pill-disconnected")
+            self.conn_pill.add_css_class("pill-connected")
+            self.connect_btn.set_label("Disconnect")
+            self._log(f"Connected to {port}: {info.firmware_id} (max_chunk={info.max_chunk}, armed={info.armed})")
+        except Exception as exc:
+            self._show_alert(
+                "Connection Failed",
+                f"Could not connect to {port}:\n\n{exc}\n\n"
+                "On Linux, ensure you have permission to open /dev/ttyACM* "
+                "(install 99-ite-programmer.rules or add your user to the uucp/dialout group).",
+            )
+        self._update_controls()
+
+    def _disconnect(self) -> None:
+        if self.client is not None:
+            try:
+                self.client.close()
+            except Exception:
+                pass
+            self.client = None
+        self.conn_pill.set_label("Disconnected")
+        self.conn_pill.remove_css_class("pill-connected")
+        self.conn_pill.add_css_class("pill-disconnected")
+        self.connect_btn.set_label("Connect")
+        self._log("Disconnected from RP2040.")
+        self._update_controls()
+
+    def _enter_bootsel(self) -> None:
+        if not self.client:
+            return
+
+        def _do():
+            try:
+                assert self.client is not None
+                self.client.enter_bootsel()
+                self._log("RP2040 rebooting into BOOTSEL mode.")
+            except Exception as exc:
+                self._log(f"BOOTSEL error: {exc}")
+            self._disconnect()
+
+        self._show_confirm(
+            "Reboot to BOOTSEL?",
+            "Reboot the RP2040 into USB mass-storage bootloader mode to flash new programmer firmware?",
+            "Reboot",
+            _do,
+        )
+
+    def _update_controls(self) -> None:
+        connected = self.client is not None
+        busy = self._busy
+        pinmap_ok = not self._build_pinmap_from_ui().validate()
+
+        self.port_dropdown.set_sensitive(not connected and not busy)
+        self.refresh_btn.set_sensitive(not connected and not busy)
+        self.connect_btn.set_sensitive(not busy)
+        self.bootsel_btn.set_sensitive(connected and not busy)
+
+        self.arm_btn.set_sensitive(connected and not busy and pinmap_ok)
+        self.release_btn.set_sensitive(connected and not busy)
+        self.inspect_btn.set_sensitive(connected and not busy)
+
+        self.probe_btn.set_sensitive(connected and not busy and pinmap_ok)
+        self.pulse_init_btn.set_sensitive(connected and not busy and pinmap_ok)
+        self.dump_btn.set_sensitive(connected and not busy and pinmap_ok)
+        self.flash_btn.set_sensitive(
+            connected and not busy and pinmap_ok and self.selected_firmware_path is not None
+        )
+        self.cancel_btn.set_sensitive(busy)
+
+    # --- Background Worker Helpers ---
+
+    def _run_bg(self, fn: Callable[[], object], on_ok: Callable[[object], None]) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self._cancel_event.clear()
+        self.progress_bar.set_fraction(0.0)
+        self.progress_bar.set_text("0%")
+        self._update_controls()
+
+        def _thread_main():
+            try:
+                res = fn()
+                GLib.idle_add(self._on_bg_ok, res, on_ok)
+            except Exception as exc:
+                GLib.idle_add(self._on_bg_err, str(exc))
+
+        threading.Thread(target=_thread_main, daemon=True).start()
+
+    def _emit_progress(self, phase: str, cur: int, tot: int) -> None:
+        def _upd():
+            frac = (cur / tot) if tot > 0 else 1.0
+            self.progress_bar.set_fraction(max(0.0, min(1.0, frac)))
+            self.progress_bar.set_text(f"{int(frac * 100)}%")
+            self.progress_lbl.set_label(f"{phase}: {cur:,} / {tot:,} bytes")
+            return False
+
+        GLib.idle_add(_upd)
+
+    def _emit_log(self, msg: str) -> None:
+        GLib.idle_add(lambda: (self._log(msg), False)[1])
+
+    def _on_bg_ok(self, res, on_ok) -> bool:
+        self._busy = False
+        self.progress_bar.set_fraction(1.0)
+        self.progress_bar.set_text("100%")
+        self.progress_lbl.set_label("Done")
+        self._update_controls()
+        on_ok(res)
+        return False
+
+    def _on_bg_err(self, err: str) -> bool:
+        self._busy = False
+        self.progress_lbl.set_label("Failed / Cancelled")
+        self._log(f"ERROR: {err}")
+        self._update_controls()
+        self._show_alert("Operation Failed", err)
+        return False
+
+    def _cancel_operation(self) -> None:
+        if self._busy:
+            self._cancel_event.set()
+            self._log("Cancelling operation…")
+
+    # --- Hardware Actions ---
+
+    def _arm_pins(self) -> None:
+        if not self.client:
+            return
+        try:
+            pm = self._build_pinmap_from_ui()
+            self.client.set_pinmap(pm)
+            self._log(
+                "Pins armed! KSI4=0, KSI5=0, KSI0..3=1 asserted. "
+                "Power on (or power-cycle VSTBY on) the target board, then click Probe."
+            )
+        except Exception as exc:
+            self._show_alert("Arm Pins Failed", str(exc))
+
+    def _release_pins(self) -> None:
+        if not self.client:
+            return
+        try:
+            self.client.release_pins()
+            self._log("All RP2040 GPIOs released to Hi-Z.")
+        except Exception as exc:
+            self._show_alert("Release Pins Failed", str(exc))
+
+    def _pulse_init(self) -> None:
+        if not self.client:
+            return
+        try:
+            self.client.set_pinmap(self._build_pinmap_from_ui())
+            self.client.pulse_init(10)
+            self._log("Pulsed nInit (KSI2) low for 10 µs.")
+        except Exception as exc:
+            self._show_alert("Pulse nInit Failed", str(exc))
+
+    def _inspect_pins(self) -> None:
+        if not self.client:
+            return
+        try:
+            st = self.client.get_pin_states()
+            levels = st.signal_levels()
+            parts = []
+            for idx, sig in enumerate(SIGNAL_NAMES):
+                pin = st.raw_pinmap[idx]
+                if pin <= MAX_GPIO:
+                    parts.append(f"{sig}(GP{pin})={levels[sig]}")
+            if not parts:
+                self._log(f"Pin state: armed={st.armed}, GPIO_IN=0x{st.gpio_mask:08X} (no pins armed yet)")
+            else:
+                self._log(f"Pin levels (armed={st.armed}): " + "  ".join(parts))
+        except Exception as exc:
+            self._show_alert("Read Pin Levels Failed", str(exc))
+
+    def _probe_chip(self) -> None:
+        if not self.client:
+            return
+        pm = self._build_pinmap_from_ui()
+        ext_spi = TARGET_MODES[self.target_dd.get_selected()][1]
+        client = self.client
+
+        def job() -> ChipInfo:
+            self._emit_log("Arming pinmap and probing ITE EC via DBGR/EPP…")
+            client.set_pinmap(pm)
+            return IteDbgr(client).probe(external_spi=ext_spi)
+
+        def done(chip: ChipInfo) -> None:
+            self.last_chip = chip
+            self.chip_id_lbl.set_label(f"0x{chip.chip_id:04X} ({chip.chip_name})")
+            self.chip_ver_lbl.set_label(
+                f"0x{chip.chip_ver_raw:02X} (rev=0x{chip.revision_nibble:X}, default={chip.default_size // 1024} KiB)"
+            )
+            self.jedec_lbl.set_label(chip.jedec_id.hex(" ").upper())
+            self._log(
+                f"Detected {chip.chip_name} (ID=0x{chip.chip_id:04X}, VER=0x{chip.chip_ver_raw:02X}, "
+                f"JEDEC={chip.jedec_id.hex(' ').upper()}, default size={chip.default_size // 1024} KiB)"
+            )
+
+        self._run_bg(job, done)
+
+    def _choose_firmware(self) -> None:
+        dlg = Gtk.FileDialog(title="Select Firmware Binary to Upload")
+        filt = Gtk.FileFilter()
+        filt.set_name("Firmware Images (*.bin, *.rom, *.ec)")
+        filt.add_pattern("*.bin")
+        filt.add_pattern("*.rom")
+        filt.add_pattern("*.ec")
+        all_filt = Gtk.FileFilter()
+        all_filt.set_name("All Files")
+        all_filt.add_pattern("*")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(filt)
+        store.append(all_filt)
+        dlg.set_filters(store)
+
+        def _done(d, res):
+            try:
+                gfile = d.open_finish(res)
+            except GLib.Error:
+                return
+            if not gfile or not gfile.get_path():
+                return
+            p = Path(gfile.get_path())
+            raw = p.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()[:16]
+            self.selected_firmware_path = p
+            self.fw_lbl.set_label(f"{p.name} ({len(raw):,} B, sha256:{sha}…)")
+            self.fw_lbl.remove_css_class("dim-note")
+            self._log(f"Selected firmware: {p} ({len(raw):,} bytes)")
+            self._update_controls()
+
+        dlg.open(self, None, _done)
+
+    def _dump_firmware(self) -> None:
+        if not self.client:
+            return
+        dlg = Gtk.FileDialog(title="Save Dumped Firmware")
+        dlg.set_initial_name(f"ec_dump_{datetime.now().strftime('%Y%m%d_%H%M%S')}.bin")
+
+        def _chosen(d, res):
+            try:
+                gfile = d.save_finish(res)
+            except GLib.Error:
+                return
+            if not gfile or not gfile.get_path():
+                return
+            out_path = Path(gfile.get_path())
+            pm = self._build_pinmap_from_ui()
+            ext_spi = TARGET_MODES[self.target_dd.get_selected()][1]
+            req_size = FLASH_SIZES[self.size_dd.get_selected()][1]
+            client = self.client
+            assert client is not None
+
+            def job():
+                client.set_pinmap(pm)
+                dbgr = IteDbgr(client)
+                chip = dbgr.probe(external_spi=ext_spi)
+                size = req_size if req_size > 0 else chip.default_size
+                self._emit_log(f"Dumping {size:,} bytes ({size // 1024} KiB) from {chip.chip_name}…")
+                t0 = time.monotonic()
+                data = dbgr.dump_flash(
+                    size,
+                    external_spi=ext_spi,
+                    progress=self._emit_progress,
+                    cancel_check=self._cancel_event.is_set,
+                )
+                dt = time.monotonic() - t0
+                out_path.write_bytes(data)
+                return out_path, data, dt, chip
+
+            def done(result):
+                p, data, dt, chip = result
+                self.last_chip = chip
+                self.chip_id_lbl.set_label(f"0x{chip.chip_id:04X} ({chip.chip_name})")
+                self.jedec_lbl.set_label(chip.jedec_id.hex(" ").upper())
+                sha = hashlib.sha256(data).hexdigest()
+                rate = len(data) / 1024.0 / max(dt, 0.001)
+                self._log(f"Dump saved: {p} ({len(data):,} B in {dt:.2f}s, {rate:.1f} KiB/s)")
+                self._log(f"SHA-256: {sha}")
+                self._show_alert("Dump Complete", f"Saved {len(data):,} bytes to:\n{p}\n\nSHA-256:\n{sha}")
+
+            self._run_bg(job, done)
+
+        dlg.save(self, None, _chosen)
+
+    def _flash_firmware(self) -> None:
+        if not self.client or not self.selected_firmware_path:
+            return
+        fw_path = self.selected_firmware_path
+        image = fw_path.read_bytes()
+        target_lbl, ext_spi = TARGET_MODES[self.target_dd.get_selected()]
+        erase_lbl, erase_mode = ERASE_MODES[self.erase_dd.get_selected()]
+        _prog_lbl, prog_mode = PROG_MODES[self.prog_dd.get_selected()]
+        verify = self.verify_chk.get_active()
+        do_backup = self.backup_chk.get_active()
+
+        def _confirmed():
+            pm = self._build_pinmap_from_ui()
+            client = self.client
+            assert client is not None
+
+            def job():
+                client.set_pinmap(pm)
+                dbgr = IteDbgr(client)
+                chip = dbgr.probe(external_spi=ext_spi)
+                self._emit_log(
+                    f"Target confirmed: {chip.chip_name} (0x{chip.chip_id:04X}, JEDEC {chip.jedec_id.hex(' ').upper()})"
+                )
+
+                backup_path: Optional[Path] = None
+                if do_backup:
+                    bkp_size = max(len(image), chip.default_size)
+                    self._emit_log(f"Backing up existing flash ({bkp_size:,} B)…")
+                    old = dbgr.dump_flash(
+                        bkp_size,
+                        external_spi=ext_spi,
+                        progress=lambda _ph, c, t: self._emit_progress("Backing up", c, t),
+                        cancel_check=self._cancel_event.is_set,
+                    )
+                    backup_path = fw_path.with_name(
+                        f"backup_{chip.chip_id:04X}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.bin"
+                    )
+                    backup_path.write_bytes(old)
+                    self._emit_log(f"Backup saved to {backup_path}")
+
+                t0 = time.monotonic()
+                dbgr.flash_firmware(
+                    image,
+                    external_spi=ext_spi,
+                    erase_mode=erase_mode,
+                    prog_mode=prog_mode,
+                    verify=verify,
+                    progress=self._emit_progress,
+                    log=self._emit_log,
+                    cancel_check=self._cancel_event.is_set,
+                )
+                return time.monotonic() - t0, backup_path, chip
+
+            def done(result):
+                dt, backup_path, chip = result
+                self.last_chip = chip
+                msg = f"Successfully uploaded {fw_path.name} ({len(image):,} bytes) in {dt:.2f}s."
+                if backup_path:
+                    msg += f"\n\nPre-flash backup saved to:\n{backup_path}"
+                msg += "\n\nPower-cycle VSTBY on the target board before disconnecting the cable."
+                self._log(f"Upload complete in {dt:.2f}s.")
+                self._show_alert("Firmware Upload Complete", msg)
+
+            self._run_bg(job, done)
+
+        self._show_confirm(
+            "Confirm Firmware Upload",
+            f"Upload {fw_path.name} ({len(image):,} bytes) to the target ITE EC?\n\n"
+            f"Target: {target_lbl}\n"
+            f"Erase:  {erase_lbl}\n"
+            f"Verify: {'Yes' if verify else 'No'}",
+            "Upload Firmware",
+            _confirmed,
+            destructive=True,
+        )
+
+    def _on_close_request(self, _win) -> bool:
+        self._cancel_event.set()
+        if self.client is not None:
+            try:
+                self.client.close()
+            except Exception:
+                pass
+        return False
+
+
+class IteProgApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="dev.iteprog.KBSProgrammer")
+
+    def do_activate(self) -> None:
+        style_mgr = Adw.StyleManager.get_default()
+        style_mgr.set_color_scheme(Adw.ColorScheme.PREFER_DARK)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(CUSTOM_CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        win = self.props.active_window
+        if not win:
+            win = MainWindow(self)
+        win.present()
+
+
+def main() -> int:
+    app = IteProgApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

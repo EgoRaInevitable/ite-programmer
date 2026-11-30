@@ -1,0 +1,19 @@
+[project]
+name = "ite-programmer"
+version = "0.1.0"
+description = "RP2040-based ITE EC DBGR/KBS (IEEE-1284 EPP) firmware dumper and flasher"
+requires-python = ">=3.11"
+# Zero pip dependencies required on Linux (uses stdlib POSIX termios + system GTK4/Adwaita).
+# On non-POSIX systems, install pyserial.
+dependencies = []
+
+[project.scripts]
+ite-prog-gui = "ite_prog.gui:main"
+ite-prog-cli = "ite_prog.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ite_prog"]

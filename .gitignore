@@ -1,0 +1,20 @@
+# Rust build artifacts
+firmware/target/
+
+# Python caches & virtualenvs
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+
+# Firmware dumps & local backups
+*.bin
+*.rom
+*.ec
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*~

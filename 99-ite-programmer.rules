@@ -1,0 +1,3 @@
+# Grant local user access to the RP2040 ITE KBS Programmer USB-CDC interface
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", ATTRS{idProduct}=="f001", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="2e8a", ATTR{idProduct}=="f001", TAG+="uaccess"
