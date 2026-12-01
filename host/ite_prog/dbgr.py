@@ -21,6 +21,7 @@ REG_BREAK = 0x27
 REG_ECMSADDR0 = 0x2E
 REG_ECMSADDR1 = 0x2F
 REG_ECMSDATA = 0x30
+REG_ECMSADDR2 = 0x80
 
 # Informational table of common ITE EC Chip IDs and typical internal flash sizes
 KNOWN_CHIPS: dict[int, Tuple[str, int]] = {
@@ -80,12 +81,28 @@ class IteDbgr:
         ver = self.client.dbgr_read_reg(REG_CHIPVER)
         return ((id_h << 8) | id_l), ver
 
-    def read_xram_byte(self, addr: int) -> int:
+    def detect_ecms_3byte(self) -> bool:
+        """Auto-detect whether ECMS peripheral access (0x2000) requires 24-bit addr2=0xF0."""
+        chip_id, _ = self.read_chip_id()
+        exp_h = (chip_id >> 8) & 0xFF
+        exp_l = chip_id & 0xFF
+        if self.read_xram_byte(0x2000) == exp_h and self.read_xram_byte(0x2001) == exp_l:
+            return False
+        self.client.dbgr_write_reg(REG_ECMSADDR2, 0xF0)
+        if self.read_xram_byte(0x2000) == exp_h and self.read_xram_byte(0x2001) == exp_l:
+            return True
+        return False
+
+    def read_xram_byte(self, addr: int, ecms_3byte: bool = False) -> int:
+        if ecms_3byte:
+            self.client.dbgr_write_reg(REG_ECMSADDR2, ((addr >> 16) & 0xFF) or 0xF0)
         self.client.dbgr_write_reg(REG_ECMSADDR1, (addr >> 8) & 0xFF)
         self.client.dbgr_write_reg(REG_ECMSADDR0, addr & 0xFF)
         return self.client.dbgr_read_reg(REG_ECMSDATA)
 
-    def write_xram_byte(self, addr: int, val: int) -> None:
+    def write_xram_byte(self, addr: int, val: int, ecms_3byte: bool = False) -> None:
+        if ecms_3byte:
+            self.client.dbgr_write_reg(REG_ECMSADDR2, ((addr >> 16) & 0xFF) or 0xF0)
         self.client.dbgr_write_reg(REG_ECMSADDR1, (addr >> 8) & 0xFF)
         self.client.dbgr_write_reg(REG_ECMSADDR0, addr & 0xFF)
         self.client.dbgr_write_reg(REG_ECMSDATA, val & 0xFF)

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict
 
 from .dbgr import IteDbgr
+from .pd import EcI2cBridge, ItePdProgrammer, SMBUS_CHANNELS
 from .pinmap import PinMap, SIGNAL_NAMES
 from .protocol import Rp2040Client, list_serial_devices
 
@@ -112,6 +113,71 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_flash.add_argument("--no-verify", action="store_true", help="Skip post-flash verification")
 
+    # --- ITE PD IC (via EC SMBus/I2C bridge) subcommands ---
+    p_pd_scan = sub.add_parser("pd-scan", help="Scan EC SMBus/I2C channels for ITE PD and other I2C devices")
+    p_pd_scan.add_argument(
+        "--i2c-ch",
+        type=int,
+        choices=list(SMBUS_CHANNELS.keys()),
+        help="EC SMBus channel 0..5 (A..F); scans all channels if omitted",
+    )
+    p_pd_scan.add_argument(
+        "--i2c-clock",
+        type=int,
+        choices=[50, 100, 400],
+        help="Override EC I2C clock speed in kHz (default: keep EC clock or 100 kHz)",
+    )
+
+    def _add_pd_common(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument(
+            "--i2c-ch",
+            type=int,
+            required=True,
+            choices=list(SMBUS_CHANNELS.keys()),
+            help="EC SMBus/I2C master channel 0..5 (A..F)",
+        )
+        sp.add_argument(
+            "--i2c-addr",
+            type=lambda x: int(x, 0),
+            required=True,
+            help="8-bit I2C slave address of ITE PD IC (e.g. 0x80, 0x84, 0x98, 0x9C)",
+        )
+        sp.add_argument(
+            "--i2c-clock",
+            type=int,
+            choices=[50, 100, 400],
+            help="Override EC I2C clock speed in kHz (50, 100, or 400)",
+        )
+        sp.add_argument(
+            "--no-reset",
+            action="store_true",
+            help="Skip WDT reset of PD IC after operation",
+        )
+
+    p_pd_probe = sub.add_parser("pd-probe", help="Identify an ITE PD IC (IT885x/IT52xx) via EC I2C bridge")
+    _add_pd_common(p_pd_probe)
+
+    p_pd_dump = sub.add_parser("pd-dump", help="Dump firmware from an ITE PD IC via EC I2C bridge")
+    p_pd_dump.add_argument("output", help="Output binary file path")
+    _add_pd_common(p_pd_dump)
+    p_pd_dump.add_argument(
+        "-s",
+        "--size",
+        type=lambda x: int(x, 0),
+        help="Bytes to read (e.g. 0x20000 or 131072; auto-detected from PD chip ID if omitted)",
+    )
+
+    p_pd_flash = sub.add_parser("pd-flash", help="Erase, program, and verify firmware onto an ITE PD IC via EC I2C")
+    p_pd_flash.add_argument("input", help="Input PD firmware binary path")
+    _add_pd_common(p_pd_flash)
+    p_pd_flash.add_argument(
+        "--erase",
+        choices=["chip", "sector"],
+        default="chip",
+        help="PD erase strategy (default: chip / 0x07)",
+    )
+    p_pd_flash.add_argument("--no-verify", action="store_true", help="Skip post-flash verification")
+
     sub.add_parser("bootsel", help="Reboot RP2040 into USB BOOTSEL mode for firmware updates")
 
     args = parser.parse_args(argv)
@@ -206,6 +272,83 @@ def main(argv: list[str] | None = None) -> int:
             )
             dt = time.monotonic() - t0
             print(f"Flash complete in {dt:.2f}s.")
+            return 0
+
+        if args.cmd == "pd-scan":
+            ec_id, ec_ver = dbgr.read_chip_id()
+            bridge = EcI2cBridge(dbgr)
+            print(
+                f"EC Bridge: 0x{ec_id:04X} (ver 0x{ec_ver:02X}, "
+                f"ECMS={'24-bit' if bridge.ecms_3byte else '16-bit'})"
+            )
+            channels = [args.i2c_ch] if args.i2c_ch is not None else list(SMBUS_CHANNELS.keys())
+            for ch in channels:
+                st, hits = bridge.scan_channel(ch, clock_khz=args.i2c_clock)
+                clk_str = f"{st.clock_khz} kHz" if st.clock_khz else "disabled"
+                print(
+                    f"  Ch {ch} ({st.letter}): SDA={st.sda} SCL={st.scl} clk={clk_str} "
+                    f"HOSTA=0x{st.hosta:02X} HOCTL2=0x{st.hoctl2:02X}"
+                )
+                if not hits:
+                    print("    (no responding I2C devices)")
+                else:
+                    for h in hits:
+                        tag = "  <-- common ITE PD addr" if h.likely_ite_pd else ""
+                        print(
+                            f"    8-bit 0x{h.addr8:02X} (7-bit 0x{h.addr7:02X}) "
+                            f"sample=0x{h.sample_byte:02X}{tag}"
+                        )
+            return 0
+
+        if args.cmd == "pd-probe":
+            ec_id, _ = dbgr.read_chip_id()
+            bridge = EcI2cBridge(dbgr)
+            pd = ItePdProgrammer(bridge, args.i2c_ch, args.i2c_addr, clock_khz=args.i2c_clock)
+            pd_info = pd.probe(read_signature=True, reset_after=not args.no_reset)
+            print(f"EC Bridge:     0x{ec_id:04X} (Ch {args.i2c_ch}, 8-bit 0x{pd_info.addr8:02X} / 7-bit 0x{pd_info.addr8 >> 1:02X})")
+            print(f"PD Chip:       {pd_info.chip_name}")
+            print(f"PD Chip ID:    {pd_info.id_hex}")
+            sz = f"{pd_info.flash_size_bytes} bytes ({pd_info.flash_size_bytes // 1024} KiB)" if pd_info.flash_size_bytes else "Unknown"
+            print(f"Flash Size:    {sz}")
+            print(f"Access Code:   0x{pd_info.access_code:04X} (addr_len={pd_info.addr_len}, shift={pd_info.addr_shift})")
+            if pd_info.running_ver is not None:
+                print(f"Running Ver:   {pd_info.running_ver.hex(' ').upper()}")
+            print(f"Flash Sig:     {pd_info.signature_text}")
+            return 0
+
+        if args.cmd == "pd-dump":
+            bridge = EcI2cBridge(dbgr)
+            pd = ItePdProgrammer(bridge, args.i2c_ch, args.i2c_addr, clock_khz=args.i2c_clock)
+            t0 = time.monotonic()
+            pd_info, data = pd.dump_flash(
+                size=args.size,
+                reset_after=not args.no_reset,
+                progress=_progress_printer,
+                log=lambda m: print(f"  [info] {m}"),
+            )
+            dt = time.monotonic() - t0
+            Path(args.output).write_bytes(data)
+            sha = hashlib.sha256(data).hexdigest()
+            print(f"Saved {len(data)} bytes from {pd_info.chip_name} to {args.output} in {dt:.2f}s")
+            print(f"SHA-256: {sha}")
+            return 0
+
+        if args.cmd == "pd-flash":
+            image = Path(args.input).read_bytes()
+            bridge = EcI2cBridge(dbgr)
+            pd = ItePdProgrammer(bridge, args.i2c_ch, args.i2c_addr, clock_khz=args.i2c_clock)
+            print(f"Flashing PD image {args.input} ({len(image)} bytes, SHA-256 {hashlib.sha256(image).hexdigest()[:16]}...)...")
+            t0 = time.monotonic()
+            pd_info = pd.flash_firmware(
+                image,
+                erase_mode=args.erase,
+                verify=not args.no_verify,
+                reset_after=not args.no_reset,
+                progress=_progress_printer,
+                log=lambda m: print(f"  [info] {m}"),
+            )
+            dt = time.monotonic() - t0
+            print(f"PD flash complete on {pd_info.chip_name} in {dt:.2f}s.")
             return 0
 
     return 0

@@ -21,6 +21,13 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from .dbgr import ChipInfo, IteDbgr  # noqa: E402
+from .pd import (  # noqa: E402
+    COMMON_PD_ADDRS_8BIT,
+    SMBUS_CHANNELS,
+    EcI2cBridge,
+    ItePdProgrammer,
+    PdChipInfo,
+)
 from .pinmap import (  # noqa: E402
     MAX_GPIO,
     REQUIRED_SIGNALS,
@@ -63,6 +70,38 @@ PROG_MODES: List[Tuple[str, str]] = [
 TARGET_MODES: List[Tuple[str, bool]] = [
     ("Internal e-flash (0x7FFF_FExx)", False),
     ("External SPI Flash (0xFFFF_FExx)", True),
+]
+
+PD_CHANNELS: List[Tuple[str, int]] = [
+    (f"Channel {ch} (Design {regs.letter})", ch) for ch, regs in SMBUS_CHANNELS.items()
+]
+
+PD_ADDR_PRESETS: List[Tuple[str, Optional[int]]] = [
+    ("0x80 (7-bit 0x40)", 0x80),
+    ("0x84 (7-bit 0x42)", 0x84),
+    ("0x98 (7-bit 0x4C)", 0x98),
+    ("0x9C (7-bit 0x4E)", 0x9C),
+    ("Custom hex…", None),
+]
+
+PD_CLOCKS: List[Tuple[str, Optional[int]]] = [
+    ("Auto (keep EC / 100 kHz)", None),
+    ("50 kHz", 50),
+    ("100 kHz", 100),
+    ("400 kHz", 400),
+]
+
+PD_FLASH_SIZES: List[Tuple[str, int]] = [
+    ("Auto (from PD Chip ID)", 0),
+    ("32 KiB", 32 * 1024),
+    ("64 KiB", 64 * 1024),
+    ("128 KiB", 128 * 1024),
+    ("256 KiB", 256 * 1024),
+]
+
+PD_ERASE_MODES: List[Tuple[str, str]] = [
+    ("Full Chip Erase (0x07 — Recommended)", "chip"),
+    ("1 KiB Sector Erase (0x06)", "sector"),
 ]
 
 CUSTOM_CSS = b"""
@@ -137,16 +176,19 @@ textview.logview {
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app)
-        self.set_title("ITE EC KBS/EPP Programmer (RP2040)")
-        self.set_default_size(1180, 780)
+        self.set_title("ITE EC & PD Programmer (RP2040)")
+        self.set_default_size(1220, 820)
 
         self.client: Optional[Rp2040Client] = None
         self._busy = False
         self._cancel_event = threading.Event()
         self.last_chip: Optional[ChipInfo] = None
+        self.last_pd_chip: Optional[PdChipInfo] = None
         self.selected_firmware_path: Optional[Path] = None
+        self.selected_pd_firmware_path: Optional[Path] = None
         self.current_profile_path: Optional[Path] = None
         self._updating_dropdowns = False
+        self._updating_pd_addr = False
 
         self._ports: List[DeviceInfo] = []
         self._signal_choices: List[Tuple[str, str]] = [("Unassigned", "")] + [
@@ -176,8 +218,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         header = Adw.HeaderBar()
         title_w = Adw.WindowTitle(
-            title="ITE EC KBS/EPP Programmer",
-            subtitle="RP2040 IEEE-1284 EPP / DBGR Flasher",
+            title="ITE EC & PD Programmer",
+            subtitle="RP2040 IEEE-1284 EPP / DBGR + EC I2C Bridge Flasher",
         )
         header.set_title_widget(title_w)
 
@@ -356,6 +398,72 @@ class MainWindow(Adw.ApplicationWindow):
         col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         col.set_margin_start(6)
 
+        # Mode switcher: ITE EC Flash vs ITE PD IC (via EC I2C)
+        self.mode_stack = Adw.ViewStack()
+        self.mode_stack.add_titled(self._build_ec_tab(), "ec", "ITE EC Flash")
+        self.mode_stack.add_titled(self._build_pd_tab(), "pd", "ITE PD IC (via EC I2C)")
+
+        switcher = Adw.ViewSwitcher()
+        switcher.set_stack(self.mode_stack)
+        switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+        col.append(switcher)
+        col.append(self.mode_stack)
+
+        # Shared progress card
+        prog_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        prog_card.add_css_class("card-box")
+
+        prog_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.progress_lbl = Gtk.Label(label="Idle", xalign=0.0)
+        self.progress_lbl.add_css_class("dim-note")
+        self.progress_lbl.set_hexpand(True)
+        prog_hdr.append(self.progress_lbl)
+
+        self.cancel_btn = Gtk.Button(label="Cancel")
+        self.cancel_btn.connect("clicked", lambda _b: self._cancel_operation())
+        prog_hdr.append(self.cancel_btn)
+        prog_card.append(prog_hdr)
+
+        self.progress_bar = Gtk.ProgressBar()
+        self.progress_bar.set_show_text(True)
+        self.progress_bar.set_fraction(0.0)
+        self.progress_bar.set_text("0%")
+        prog_card.append(self.progress_bar)
+        col.append(prog_card)
+
+        # Shared Activity Log card
+        log_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        log_card.add_css_class("card-box")
+        log_card.set_vexpand(True)
+
+        log_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lt = Gtk.Label(label="Activity Log", xalign=0.0)
+        lt.add_css_class("section-title")
+        lt.set_hexpand(True)
+        log_hdr.append(lt)
+
+        clr_log = Gtk.Button(label="Clear")
+        clr_log.connect("clicked", lambda _b: self.log_buf.set_text(""))
+        log_hdr.append(clr_log)
+        log_card.append(log_hdr)
+
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_vexpand(True)
+        self.log_view = Gtk.TextView()
+        self.log_view.set_editable(False)
+        self.log_view.set_cursor_visible(False)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.log_view.add_css_class("logview")
+        self.log_buf = self.log_view.get_buffer()
+        log_scroll.set_child(self.log_view)
+        log_card.append(log_scroll)
+        col.append(log_card)
+
+        return col
+
+    def _build_ec_tab(self) -> Gtk.Widget:
+        tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+
         # 1. Target Identification card
         id_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         id_card.add_css_class("card-box")
@@ -396,13 +504,13 @@ class MainWindow(Adw.ApplicationWindow):
             info_grid.attach(kl, 0, r, 1, 1)
             info_grid.attach(w, 1, r, 1, 1)
         id_card.append(info_grid)
-        col.append(id_card)
+        tab.append(id_card)
 
         # 2. Flash Operations card
         op_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         op_card.add_css_class("card-box")
 
-        op_title = Gtk.Label(label="Firmware Dump & Upload", xalign=0.0)
+        op_title = Gtk.Label(label="EC Firmware Dump & Upload", xalign=0.0)
         op_title.add_css_class("section-title")
         op_card.append(op_title)
 
@@ -426,7 +534,6 @@ class MainWindow(Adw.ApplicationWindow):
             cfg_grid.attach(dd, 1, r, 1, 1)
         op_card.append(cfg_grid)
 
-        # Firmware file picker row
         fw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.fw_lbl = Gtk.Label(label="No firmware file selected", xalign=0.0)
         self.fw_lbl.add_css_class("mono")
@@ -460,52 +567,154 @@ class MainWindow(Adw.ApplicationWindow):
         self.flash_btn.add_css_class("destructive-action")
         self.flash_btn.connect("clicked", lambda _b: self._flash_firmware())
         act_row.append(self.flash_btn)
-
-        self.cancel_btn = Gtk.Button(label="Cancel")
-        self.cancel_btn.connect("clicked", lambda _b: self._cancel_operation())
-        act_row.append(self.cancel_btn)
         op_card.append(act_row)
+        tab.append(op_card)
 
-        self.progress_lbl = Gtk.Label(label="Idle", xalign=0.0)
-        self.progress_lbl.add_css_class("dim-note")
-        op_card.append(self.progress_lbl)
+        return tab
 
-        self.progress_bar = Gtk.ProgressBar()
-        self.progress_bar.set_show_text(True)
-        self.progress_bar.set_fraction(0.0)
-        self.progress_bar.set_text("0%")
-        op_card.append(self.progress_bar)
-        col.append(op_card)
+    def _build_pd_tab(self) -> Gtk.Widget:
+        tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
 
-        # 3. Log card
-        log_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        log_card.add_css_class("card-box")
-        log_card.set_vexpand(True)
+        # 1. EC I2C Bridge & PD Target card
+        pd_id_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        pd_id_card.add_css_class("card-box")
 
-        log_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        lt = Gtk.Label(label="Activity Log", xalign=0.0)
-        lt.add_css_class("section-title")
-        lt.set_hexpand(True)
-        log_hdr.append(lt)
+        pd_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pd_title = Gtk.Label(label="Target ITE USB-PD IC (IT885x / IT52xx via EC I2C)")
+        pd_title.add_css_class("section-title")
+        pd_title.set_halign(Gtk.Align.START)
+        pd_title.set_hexpand(True)
+        pd_hdr.append(pd_title)
 
-        clr_log = Gtk.Button(label="Clear")
-        clr_log.connect("clicked", lambda _b: self.log_buf.set_text(""))
-        log_hdr.append(clr_log)
-        log_card.append(log_hdr)
+        self.pd_scan_btn = Gtk.Button(label="Scan EC I2C")
+        self.pd_scan_btn.set_tooltip_text("Scan all 6 EC SMBus/I2C channels (0–5) for connected devices")
+        self.pd_scan_btn.connect("clicked", lambda _b: self._pd_scan_bus())
+        pd_hdr.append(self.pd_scan_btn)
 
-        log_scroll = Gtk.ScrolledWindow()
-        log_scroll.set_vexpand(True)
-        self.log_view = Gtk.TextView()
-        self.log_view.set_editable(False)
-        self.log_view.set_cursor_visible(False)
-        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self.log_view.add_css_class("logview")
-        self.log_buf = self.log_view.get_buffer()
-        log_scroll.set_child(self.log_view)
-        log_card.append(log_scroll)
-        col.append(log_card)
+        self.pd_probe_btn = Gtk.Button(label="Probe PD Chip")
+        self.pd_probe_btn.add_css_class("suggested-action")
+        self.pd_probe_btn.connect("clicked", lambda _b: self._pd_probe())
+        pd_hdr.append(self.pd_probe_btn)
+        pd_id_card.append(pd_hdr)
 
-        return col
+        bus_grid = Gtk.Grid(column_spacing=10, row_spacing=6)
+        self.pd_ch_dd = Gtk.DropDown.new_from_strings([c[0] for c in PD_CHANNELS])
+        self.pd_ch_dd.set_hexpand(True)
+
+        addr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pd_addr_dd = Gtk.DropDown.new_from_strings([a[0] for a in PD_ADDR_PRESETS])
+        self.pd_addr_dd.connect("notify::selected", self._on_pd_addr_preset_changed)
+        addr_box.append(self.pd_addr_dd)
+
+        self.pd_addr_entry = Gtk.Entry()
+        self.pd_addr_entry.set_text("0x80")
+        self.pd_addr_entry.set_width_chars(8)
+        self.pd_addr_entry.add_css_class("mono")
+        self.pd_addr_entry.set_tooltip_text("8-bit I2C slave address in hex (e.g. 0x80, 0x84, 0x98, 0x9C)")
+        self.pd_addr_entry.connect("changed", self._on_pd_addr_entry_changed)
+        addr_box.append(self.pd_addr_entry)
+
+        self.pd_clk_dd = Gtk.DropDown.new_from_strings([c[0] for c in PD_CLOCKS])
+        self.pd_clk_dd.set_hexpand(True)
+
+        for r, (label, widget) in enumerate(
+            [
+                ("EC I2C Channel:", self.pd_ch_dd),
+                ("PD 8-bit Address:", addr_box),
+                ("I2C Clock Rate:", self.pd_clk_dd),
+            ]
+        ):
+            kl = Gtk.Label(label=label, xalign=0.0)
+            bus_grid.attach(kl, 0, r, 1, 1)
+            bus_grid.attach(widget, 1, r, 1, 1)
+        pd_id_card.append(bus_grid)
+
+        pd_info_grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        self.pd_chip_lbl = Gtk.Label(label="—", xalign=0.0)
+        self.pd_size_lbl = Gtk.Label(label="—", xalign=0.0)
+        self.pd_sig_lbl = Gtk.Label(label="—", xalign=0.0)
+        for r, (k, w) in enumerate(
+            [
+                ("Detected PD:", self.pd_chip_lbl),
+                ("Chip ID / Flash:", self.pd_size_lbl),
+                ("Flash Signature:", self.pd_sig_lbl),
+            ]
+        ):
+            kl = Gtk.Label(label=k, xalign=0.0)
+            kl.add_css_class("dim-note")
+            w.add_css_class("mono")
+            w.set_hexpand(True)
+            pd_info_grid.attach(kl, 0, r, 1, 1)
+            pd_info_grid.attach(w, 1, r, 1, 1)
+        pd_id_card.append(pd_info_grid)
+        tab.append(pd_id_card)
+
+        # 2. PD Firmware Dump & Upload card
+        pd_op_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        pd_op_card.add_css_class("card-box")
+
+        pd_op_title = Gtk.Label(label="PD Firmware Dump & Upload", xalign=0.0)
+        pd_op_title.add_css_class("section-title")
+        pd_op_card.append(pd_op_title)
+
+        pd_cfg_grid = Gtk.Grid(column_spacing=10, row_spacing=6)
+        self.pd_size_dd = Gtk.DropDown.new_from_strings([s[0] for s in PD_FLASH_SIZES])
+        self.pd_size_dd.set_hexpand(True)
+        self.pd_erase_dd = Gtk.DropDown.new_from_strings([e[0] for e in PD_ERASE_MODES])
+        self.pd_erase_dd.set_hexpand(True)
+
+        for r, (label, dd) in enumerate(
+            [
+                ("Dump Size:", self.pd_size_dd),
+                ("Erase Mode:", self.pd_erase_dd),
+            ]
+        ):
+            kl = Gtk.Label(label=label, xalign=0.0)
+            pd_cfg_grid.attach(kl, 0, r, 1, 1)
+            pd_cfg_grid.attach(dd, 1, r, 1, 1)
+        pd_op_card.append(pd_cfg_grid)
+
+        pd_fw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.pd_fw_lbl = Gtk.Label(label="No PD firmware file selected", xalign=0.0)
+        self.pd_fw_lbl.add_css_class("mono")
+        self.pd_fw_lbl.add_css_class("dim-note")
+        self.pd_fw_lbl.set_hexpand(True)
+        self.pd_fw_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        pd_fw_row.append(self.pd_fw_lbl)
+
+        self.pd_choose_fw_btn = Gtk.Button(label="Choose PD Firmware…")
+        self.pd_choose_fw_btn.connect("clicked", lambda _b: self._choose_pd_firmware())
+        pd_fw_row.append(self.pd_choose_fw_btn)
+        pd_op_card.append(pd_fw_row)
+
+        pd_opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        self.pd_verify_chk = Gtk.CheckButton(label="Verify after upload")
+        self.pd_verify_chk.set_active(True)
+        pd_opts_row.append(self.pd_verify_chk)
+
+        self.pd_backup_chk = Gtk.CheckButton(label="Auto-backup PD flash")
+        self.pd_backup_chk.set_active(True)
+        pd_opts_row.append(self.pd_backup_chk)
+
+        self.pd_reset_chk = Gtk.CheckButton(label="WDT Reset after op")
+        self.pd_reset_chk.set_active(True)
+        pd_opts_row.append(self.pd_reset_chk)
+        pd_op_card.append(pd_opts_row)
+
+        pd_act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.pd_dump_btn = Gtk.Button(label="Dump Existing PD Firmware…")
+        self.pd_dump_btn.add_css_class("suggested-action")
+        self.pd_dump_btn.connect("clicked", lambda _b: self._pd_dump_firmware())
+        pd_act_row.append(self.pd_dump_btn)
+
+        self.pd_flash_btn = Gtk.Button(label="Upload Fresh PD Firmware")
+        self.pd_flash_btn.add_css_class("destructive-action")
+        self.pd_flash_btn.connect("clicked", lambda _b: self._pd_flash_firmware())
+        pd_act_row.append(self.pd_flash_btn)
+        pd_op_card.append(pd_act_row)
+        tab.append(pd_op_card)
+
+        return tab
 
     # --- Dialog & Logging Helpers ---
 
@@ -815,6 +1024,18 @@ class MainWindow(Adw.ApplicationWindow):
         self.flash_btn.set_sensitive(
             connected and not busy and pinmap_ok and self.selected_firmware_path is not None
         )
+
+        pd_addr_ok = self._parse_pd_addr8() is not None
+        self.pd_scan_btn.set_sensitive(connected and not busy and pinmap_ok)
+        self.pd_probe_btn.set_sensitive(connected and not busy and pinmap_ok and pd_addr_ok)
+        self.pd_dump_btn.set_sensitive(connected and not busy and pinmap_ok and pd_addr_ok)
+        self.pd_flash_btn.set_sensitive(
+            connected
+            and not busy
+            and pinmap_ok
+            and pd_addr_ok
+            and self.selected_pd_firmware_path is not None
+        )
         self.cancel_btn.set_sensitive(busy)
 
     # --- Background Worker Helpers ---
@@ -1107,6 +1328,335 @@ class MainWindow(Adw.ApplicationWindow):
             f"Erase:  {erase_lbl}\n"
             f"Verify: {'Yes' if verify else 'No'}",
             "Upload Firmware",
+            _confirmed,
+            destructive=True,
+        )
+
+    # --- ITE PD IC Actions (via EC I2C Bridge) ---
+
+    def _on_pd_addr_preset_changed(self, dd: Gtk.DropDown, _pspec) -> None:
+        if self._updating_pd_addr:
+            return
+        idx = dd.get_selected()
+        if 0 <= idx < len(PD_ADDR_PRESETS):
+            addr = PD_ADDR_PRESETS[idx][1]
+            if addr is not None:
+                self._updating_pd_addr = True
+                try:
+                    self.pd_addr_entry.set_text(f"0x{addr:02X}")
+                finally:
+                    self._updating_pd_addr = False
+        self._update_controls()
+
+    def _on_pd_addr_entry_changed(self, _entry: Gtk.Entry) -> None:
+        if self._updating_pd_addr:
+            return
+        parsed = self._parse_pd_addr8()
+        self._updating_pd_addr = True
+        try:
+            matched = len(PD_ADDR_PRESETS) - 1  # Custom
+            if parsed is not None:
+                for idx, (_lbl, val) in enumerate(PD_ADDR_PRESETS):
+                    if val == parsed:
+                        matched = idx
+                        break
+            self.pd_addr_dd.set_selected(matched)
+        finally:
+            self._updating_pd_addr = False
+        self._update_controls()
+
+    def _parse_pd_addr8(self) -> Optional[int]:
+        txt = self.pd_addr_entry.get_text().strip()
+        if not txt:
+            return None
+        try:
+            val = int(txt, 16) if txt.lower().startswith("0x") else int(txt, 0)
+        except ValueError:
+            return None
+        if 0x10 <= val <= 0xEE and (val & 1) == 0:
+            return val
+        return None
+
+    def _update_pd_labels(self, info: PdChipInfo) -> None:
+        self.last_pd_chip = info
+        self.pd_chip_lbl.set_label(
+            f"{info.chip_name} (Ch {info.channel}, 0x{info.addr8:02X})"
+        )
+        sz = f"{info.flash_size_bytes // 1024} KiB" if info.flash_size_bytes else "Unknown"
+        self.pd_size_lbl.set_label(
+            f"{info.id_hex}  |  {sz}  (Access 0x{info.access_code:04X})"
+        )
+        self.pd_sig_lbl.set_label(info.signature_text)
+
+    def _pd_scan_bus(self) -> None:
+        if not self.client:
+            return
+        pm = self._build_pinmap_from_ui()
+        clk = PD_CLOCKS[self.pd_clk_dd.get_selected()][1]
+        client = self.client
+
+        def job():
+            self._emit_log("Arming pinmap and scanning EC SMBus/I2C channels 0–5…")
+            client.set_pinmap(pm)
+            dbgr = IteDbgr(client)
+            ec_id, _ = dbgr.read_chip_id()
+            bridge = EcI2cBridge(dbgr)
+            self._emit_log(
+                f"EC Bridge 0x{ec_id:04X} (ECMS={'24-bit' if bridge.ecms_3byte else '16-bit'})"
+            )
+            results = []
+            for idx, ch in enumerate(SMBUS_CHANNELS.keys()):
+                if self._cancel_event.is_set():
+                    raise RuntimeError("Operation cancelled by user")
+                self._emit_progress(f"Scanning EC I2C Ch {ch}", idx, len(SMBUS_CHANNELS))
+                st, hits = bridge.scan_channel(ch, clock_khz=clk, log=self._emit_log)
+                results.append((st, hits))
+            self._emit_progress("Scanning EC I2C", len(SMBUS_CHANNELS), len(SMBUS_CHANNELS))
+            return results
+
+        def done(results) -> None:
+            first_pd = None
+            total_hits = 0
+            for st, hits in results:
+                clk_s = f"{st.clock_khz} kHz" if st.clock_khz else "off"
+                if hits:
+                    total_hits += len(hits)
+                    addrs = ", ".join(
+                        f"0x{h.addr8:02X}(7b:0x{h.addr7:02X}){'*' if h.likely_ite_pd else ''}"
+                        for h in hits
+                    )
+                    self._log(
+                        f"  Ch {st.channel} ({st.letter}, SDA={st.sda} SCL={st.scl}, {clk_s}): {addrs}"
+                    )
+                    for h in hits:
+                        if h.likely_ite_pd and first_pd is None:
+                            first_pd = h
+                else:
+                    self._log(
+                        f"  Ch {st.channel} ({st.letter}, SDA={st.sda} SCL={st.scl}, {clk_s}): no devices"
+                    )
+            if first_pd is not None:
+                self.pd_ch_dd.set_selected(first_pd.channel)
+                self.pd_addr_entry.set_text(f"0x{first_pd.addr8:02X}")
+                self._log(
+                    f"Auto-selected likely ITE PD candidate: Ch {first_pd.channel}, 8-bit 0x{first_pd.addr8:02X}. "
+                    "Click 'Probe PD Chip' to identify it."
+                )
+            elif total_hits == 0:
+                self._log("Scan finished: no I2C devices responded on channels 0–5.")
+
+        self._run_bg(job, done)
+
+    def _pd_probe(self) -> None:
+        if not self.client:
+            return
+        addr8 = self._parse_pd_addr8()
+        if addr8 is None:
+            self._show_alert("Invalid I2C Address", "Enter an even 8-bit hex address (0x10..0xEE), e.g. 0x80.")
+            return
+        pm = self._build_pinmap_from_ui()
+        ch = PD_CHANNELS[self.pd_ch_dd.get_selected()][1]
+        clk = PD_CLOCKS[self.pd_clk_dd.get_selected()][1]
+        do_reset = self.pd_reset_chk.get_active()
+        client = self.client
+
+        def job() -> PdChipInfo:
+            self._emit_log(f"Probing ITE PD IC on EC Ch {ch}, 8-bit addr 0x{addr8:02X}…")
+            client.set_pinmap(pm)
+            bridge = EcI2cBridge(IteDbgr(client))
+            pd = ItePdProgrammer(bridge, ch, addr8, clock_khz=clk)
+            return pd.probe(read_signature=True, reset_after=do_reset, log=self._emit_log)
+
+        def done(info: PdChipInfo) -> None:
+            self._update_pd_labels(info)
+
+        self._run_bg(job, done)
+
+    def _choose_pd_firmware(self) -> None:
+        dlg = Gtk.FileDialog(title="Select ITE PD Firmware Binary to Upload")
+        filt = Gtk.FileFilter()
+        filt.set_name("PD Firmware Images (*.bin, *.rom)")
+        filt.add_pattern("*.bin")
+        filt.add_pattern("*.rom")
+        all_filt = Gtk.FileFilter()
+        all_filt.set_name("All Files")
+        all_filt.add_pattern("*")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(filt)
+        store.append(all_filt)
+        dlg.set_filters(store)
+
+        def _done(d, res):
+            try:
+                gfile = d.open_finish(res)
+            except GLib.Error:
+                return
+            if not gfile or not gfile.get_path():
+                return
+            p = Path(gfile.get_path())
+            raw = p.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()[:16]
+            sig_note = ""
+            if len(raw) >= 0x50:
+                sig = "".join(chr(b) if 0x20 <= b <= 0x7E else "." for b in raw[0x40:0x50])
+                sig_note = f", sig:'{sig}'"
+            self.selected_pd_firmware_path = p
+            self.pd_fw_lbl.set_label(f"{p.name} ({len(raw):,} B{sig_note})")
+            self.pd_fw_lbl.remove_css_class("dim-note")
+            self._log(f"Selected PD firmware: {p} ({len(raw):,} bytes, sha256:{sha}…{sig_note})")
+            self._update_controls()
+
+        dlg.open(self, None, _done)
+
+    def _pd_dump_firmware(self) -> None:
+        if not self.client:
+            return
+        addr8 = self._parse_pd_addr8()
+        if addr8 is None:
+            self._show_alert("Invalid I2C Address", "Enter an even 8-bit hex address (0x10..0xEE), e.g. 0x80.")
+            return
+        ch = PD_CHANNELS[self.pd_ch_dd.get_selected()][1]
+        dlg = Gtk.FileDialog(title="Save Dumped ITE PD Firmware")
+        dlg.set_initial_name(f"pd_ch{ch}_0x{addr8:02x}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.bin")
+
+        def _chosen(d, res):
+            try:
+                gfile = d.save_finish(res)
+            except GLib.Error:
+                return
+            if not gfile or not gfile.get_path():
+                return
+            out_path = Path(gfile.get_path())
+            pm = self._build_pinmap_from_ui()
+            clk = PD_CLOCKS[self.pd_clk_dd.get_selected()][1]
+            req_size = PD_FLASH_SIZES[self.pd_size_dd.get_selected()][1]
+            do_reset = self.pd_reset_chk.get_active()
+            client = self.client
+            assert client is not None
+
+            def job():
+                client.set_pinmap(pm)
+                bridge = EcI2cBridge(IteDbgr(client))
+                pd = ItePdProgrammer(bridge, ch, addr8, clock_khz=clk)
+                t0 = time.monotonic()
+                info, data = pd.dump_flash(
+                    size=req_size if req_size > 0 else None,
+                    reset_after=do_reset,
+                    progress=self._emit_progress,
+                    log=self._emit_log,
+                    cancel_check=self._cancel_event.is_set,
+                )
+                dt = time.monotonic() - t0
+                out_path.write_bytes(data)
+                return out_path, data, dt, info
+
+            def done(result):
+                p, data, dt, info = result
+                self._update_pd_labels(info)
+                sha = hashlib.sha256(data).hexdigest()
+                rate = len(data) / 1024.0 / max(dt, 0.001)
+                self._log(f"PD dump saved: {p} ({len(data):,} B in {dt:.2f}s, {rate:.1f} KiB/s)")
+                self._log(f"SHA-256: {sha}")
+                self._show_alert(
+                    "PD Dump Complete",
+                    f"Saved {len(data):,} bytes from {info.chip_name} to:\n{p}\n\n"
+                    f"Signature: {info.signature_text}\nSHA-256:\n{sha}",
+                )
+
+            self._run_bg(job, done)
+
+        dlg.save(self, None, _chosen)
+
+    def _pd_flash_firmware(self) -> None:
+        if not self.client or not self.selected_pd_firmware_path:
+            return
+        addr8 = self._parse_pd_addr8()
+        if addr8 is None:
+            self._show_alert("Invalid I2C Address", "Enter an even 8-bit hex address (0x10..0xEE), e.g. 0x80.")
+            return
+        fw_path = self.selected_pd_firmware_path
+        image = fw_path.read_bytes()
+        if len(image) == 0 or len(image) % 1024 != 0:
+            self._show_alert(
+                "Invalid PD Firmware Image",
+                f"PD firmware size must be a non-zero multiple of 1024 bytes (got {len(image):,} bytes).",
+            )
+            return
+
+        ch = PD_CHANNELS[self.pd_ch_dd.get_selected()][1]
+        clk = PD_CLOCKS[self.pd_clk_dd.get_selected()][1]
+        erase_lbl, erase_mode = PD_ERASE_MODES[self.pd_erase_dd.get_selected()]
+        verify = self.pd_verify_chk.get_active()
+        do_backup = self.pd_backup_chk.get_active()
+        do_reset = self.pd_reset_chk.get_active()
+        sig_preview = (
+            "".join(chr(b) if 0x20 <= b <= 0x7E else "." for b in image[0x40:0x50])
+            if len(image) >= 0x50
+            else "(none)"
+        )
+
+        def _confirmed():
+            pm = self._build_pinmap_from_ui()
+            client = self.client
+            assert client is not None
+
+            def job():
+                client.set_pinmap(pm)
+                bridge = EcI2cBridge(IteDbgr(client))
+                pd = ItePdProgrammer(bridge, ch, addr8, clock_khz=clk)
+
+                backup_path: Optional[Path] = None
+                if do_backup:
+                    self._emit_log("Backing up existing PD flash before upload…")
+                    bkp_info, old_data = pd.dump_flash(
+                        size=None,
+                        reset_after=False,
+                        progress=lambda _ph, c, t: self._emit_progress("Backing up PD flash", c, t),
+                        log=self._emit_log,
+                        cancel_check=self._cancel_event.is_set,
+                    )
+                    backup_path = fw_path.with_name(
+                        f"backup_pd_{bkp_info.chip_id_raw[:2].hex()}_ch{ch}_0x{addr8:02x}_"
+                        f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.bin"
+                    )
+                    backup_path.write_bytes(old_data)
+                    self._emit_log(f"PD backup saved to {backup_path}")
+
+                t0 = time.monotonic()
+                info = pd.flash_firmware(
+                    image,
+                    erase_mode=erase_mode,
+                    verify=verify,
+                    reset_after=do_reset,
+                    progress=self._emit_progress,
+                    log=self._emit_log,
+                    cancel_check=self._cancel_event.is_set,
+                )
+                return time.monotonic() - t0, backup_path, info
+
+            def done(result):
+                dt, backup_path, info = result
+                self._update_pd_labels(info)
+                msg = (
+                    f"Successfully uploaded {fw_path.name} ({len(image):,} bytes) "
+                    f"to {info.chip_name} in {dt:.2f}s."
+                )
+                if backup_path:
+                    msg += f"\n\nPre-flash PD backup saved to:\n{backup_path}"
+                self._show_alert("PD Firmware Upload Complete", msg)
+
+            self._run_bg(job, done)
+
+        self._show_confirm(
+            "Confirm ITE PD Firmware Upload",
+            f"Upload {fw_path.name} ({len(image):,} bytes) to the ITE PD IC?\n\n"
+            f"EC Channel: Channel {ch} (Design {SMBUS_CHANNELS[ch].letter})\n"
+            f"PD Address: 8-bit 0x{addr8:02X} (7-bit 0x{addr8 >> 1:02X})\n"
+            f"Signature:  {sig_preview}\n"
+            f"Erase:      {erase_lbl}\n"
+            f"Verify:     {'Yes' if verify else 'No'}\n\n"
+            "The 16-byte signature at 0x40 is written last after verification.",
+            "Upload PD Firmware",
             _confirmed,
             destructive=True,
         )

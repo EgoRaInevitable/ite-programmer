@@ -26,11 +26,33 @@ const PAD_DRIVE_2MA: u32 = 0 << 4;
 const PAD_PUE: u32 = 1 << 3;
 const PAD_SCHMITT: u32 = 1 << 1;
 
-// DBGR register indices used by accelerated SPI Follow Mode routines
+// DBGR register indices used by accelerated SPI Follow Mode and EC I2C bridge routines
 const DBGR_ECINDAR1: u8 = 0x05;
 const DBGR_ECINDDR: u8 = 0x08;
+const DBGR_ECMSADDR0: u8 = 0x2E;
+const DBGR_ECMSADDR1: u8 = 0x2F;
+const DBGR_ECMSDATA: u8 = 0x30;
+const DBGR_ECMSADDR2: u8 = 0x80;
 const FOLLOW_SPI_CS_HIGH: u8 = 0xFE;
 const FOLLOW_SPI_DATA: u8 = 0xFD;
+
+/// Per-channel register low offsets from EC SMBus base 0x1C00 (Design A..F).
+struct SmbChRegs {
+    hosta: u8,
+    hoctl: u8,
+    trasla: u8,
+    hobdb: u8,
+    hoctl2: u8,
+}
+
+const SMB_CHANNELS: [SmbChRegs; 6] = [
+    SmbChRegs { hosta: 0x00, hoctl: 0x01, trasla: 0x03, hobdb: 0x06, hoctl2: 0x10 }, // Ch 0 (A)
+    SmbChRegs { hosta: 0x11, hoctl: 0x12, trasla: 0x14, hobdb: 0x17, hoctl2: 0x21 }, // Ch 1 (B)
+    SmbChRegs { hosta: 0x29, hoctl: 0x2A, trasla: 0x2C, hobdb: 0x2F, hoctl2: 0x32 }, // Ch 2 (C)
+    SmbChRegs { hosta: 0x35, hoctl: 0x36, trasla: 0x38, hobdb: 0x3B, hoctl2: 0x3E }, // Ch 3 (D)
+    SmbChRegs { hosta: 0xA0, hoctl: 0xA1, trasla: 0xA3, hobdb: 0xA7, hoctl2: 0xAA }, // Ch 4 (E)
+    SmbChRegs { hosta: 0xB0, hoctl: 0xB1, trasla: 0xB3, hobdb: 0xB7, hoctl2: 0xBA }, // Ch 5 (F)
+];
 
 pub const PIN_UNUSED: u8 = 0xFF;
 pub const MAX_GPIO: u8 = 29;
@@ -44,6 +66,9 @@ pub enum EppError {
     TimeoutWaitHigh = 0x04,
     TimeoutWaitLowPost = 0x05,
     SpiBusyTimeout = 0x08,
+    I2cBusError = 0x09,
+    I2cTimeout = 0x0A,
+    I2cBadChannel = 0x0B,
 }
 
 #[derive(Copy, Clone)]
@@ -624,6 +649,209 @@ impl EppEngine {
         // CS high commits the page write
         self.spi_follow_cs_high()?;
         self.spi_follow_poll_busy(500)?;
+        Ok(())
+    }
+
+    // --- Accelerated EC SMBus/I2C Master Bridge (via DBGR ECMS 0x1C00) ---
+
+    #[inline(always)]
+    fn ecms_read_lo(&self, addr_lo: u8) -> Result<u8, EppError> {
+        self.dbgr_write_reg(DBGR_ECMSADDR0, addr_lo)?;
+        self.dbgr_read_reg(DBGR_ECMSDATA)
+    }
+
+    #[inline(always)]
+    fn ecms_write_lo(&self, addr_lo: u8, val: u8) -> Result<(), EppError> {
+        self.dbgr_write_reg(DBGR_ECMSADDR0, addr_lo)?;
+        self.dbgr_write_reg(DBGR_ECMSDATA, val)
+    }
+
+    fn ec_i2c_abort(&self, ch: &SmbChRegs, pulse_kill: bool) {
+        if let Ok(c) = self.ecms_read_lo(ch.hoctl) {
+            let _ = self.ecms_write_lo(ch.hoctl, c | 0x02);
+            if pulse_kill {
+                delay_us(100);
+                let _ = self.ecms_write_lo(ch.hoctl, c & !0x02);
+                let _ = self.ecms_write_lo(ch.hoctl, c | 0x02);
+            }
+        }
+        let _ = self.ecms_write_lo(ch.hosta, 0xFE);
+        if let Ok(h2) = self.ecms_read_lo(ch.hoctl2) {
+            let _ = self.ecms_write_lo(ch.hoctl2, h2 & !0x02);
+        }
+        if let Ok(st) = self.ecms_read_lo(ch.hosta) {
+            let _ = self.ecms_write_lo(ch.hosta, st | 0x80);
+        }
+    }
+
+    fn ec_i2c_poll_hosta(&self, hosta_lo: u8, timeout_us: u32) -> Result<u8, EppError> {
+        let start = micros();
+        loop {
+            let st = self.ecms_read_lo(hosta_lo)?;
+            if (st & 0xFE) != 0 {
+                return Ok(st);
+            }
+            if micros().wrapping_sub(start) >= timeout_us {
+                return Err(EppError::I2cTimeout);
+            }
+        }
+    }
+
+    /// Perform an I2C Write, Read, or Combined Write-to-Read (Repeated-START) through
+    /// the ITE EC's hardware SMBus master controller (channels 0..=5, base 0x1C00).
+    /// Returns `Ok(())` on success, or `Err((EppError, last_hosta))` on failure.
+    pub fn ec_i2c_xfer(
+        &self,
+        channel: u8,
+        addr8: u8,
+        ecms_3byte: bool,
+        wr_data: &[u8],
+        rd_out: &mut [u8],
+    ) -> Result<(), (EppError, u8)> {
+        if !self.armed {
+            return Err((EppError::NotArmed, 0));
+        }
+        if (channel as usize) >= SMB_CHANNELS.len() {
+            return Err((EppError::I2cBadChannel, 0));
+        }
+        if wr_data.is_empty() && rd_out.is_empty() {
+            return Ok(());
+        }
+
+        let ch = &SMB_CHANNELS[channel as usize];
+
+        if ecms_3byte {
+            self.dbgr_write_reg(DBGR_ECMSADDR2, 0xF0)
+                .map_err(|e| (e, 0))?;
+        }
+        self.dbgr_write_reg(DBGR_ECMSADDR1, 0x1C)
+            .map_err(|e| (e, 0))?;
+
+        // Wait briefly if previous STOP hasn't cleared HOBY yet
+        let busy_start = micros();
+        loop {
+            let st = self.ecms_read_lo(ch.hosta).map_err(|e| (e, 0))?;
+            if (st & 0x01) == 0 {
+                break;
+            }
+            if micros().wrapping_sub(busy_start) >= 10_000 {
+                self.ec_i2c_abort(ch, true);
+                break;
+            }
+        }
+
+        const BYTE_TIMEOUT_US: u32 = 50_000;
+
+        if !wr_data.is_empty() {
+            // Write phase (standalone Write or first half of Write-to-Read)
+            self.ecms_write_lo(ch.hoctl2, 0x03).map_err(|e| (e, 0))?;
+            let st0 = self.ecms_read_lo(ch.hosta).map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.hosta, st0 | 0xFE)
+                .map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.trasla, addr8 & 0xFE)
+                .map_err(|e| (e, 0))?;
+            let st1 = self.ecms_read_lo(ch.hosta).map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.hosta, st1 | 0xFE)
+                .map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.hobdb, wr_data[0])
+                .map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.hoctl, 0x5C).map_err(|e| (e, 0))?;
+
+            for i in 0..wr_data.len() {
+                let st = match self.ec_i2c_poll_hosta(ch.hosta, BYTE_TIMEOUT_US) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.ec_i2c_abort(ch, false);
+                        return Err((e, 0));
+                    }
+                };
+                if (st & 0x7C) != 0 {
+                    self.ec_i2c_abort(ch, false);
+                    return Err((EppError::I2cBusError, st));
+                }
+                if i + 1 < wr_data.len() {
+                    self.ecms_write_lo(ch.hobdb, wr_data[i + 1])
+                        .map_err(|e| (e, 0))?;
+                    let cur = self.ecms_read_lo(ch.hosta).map_err(|e| (e, 0))?;
+                    self.ecms_write_lo(ch.hosta, cur | 0x80)
+                        .map_err(|e| (e, 0))?;
+                }
+            }
+
+            if rd_out.is_empty() {
+                // Emit STOP for Write-only
+                let h2 = self.ecms_read_lo(ch.hoctl2).map_err(|e| (e, 0))?;
+                self.ecms_write_lo(ch.hoctl2, h2 & !0x02)
+                    .map_err(|e| (e, 0))?;
+                let cur = self.ecms_read_lo(ch.hosta).map_err(|e| (e, 0))?;
+                self.ecms_write_lo(ch.hosta, cur | 0x80)
+                    .map_err(|e| (e, 0))?;
+                return Ok(());
+            }
+
+            // Combined Write-to-Read Repeated-START direction switch (IT5570 §7.7.3.4)
+            let h2 = self.ecms_read_lo(ch.hoctl2).map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.hoctl2, h2 | 0x0C)
+                .map_err(|e| (e, 0))?;
+            let cur = self.ecms_read_lo(ch.hosta).map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.hosta, cur | 0x80)
+                .map_err(|e| (e, 0))?;
+            if rd_out.len() == 1 {
+                let c = self.ecms_read_lo(ch.hoctl).map_err(|e| (e, 0))?;
+                self.ecms_write_lo(ch.hoctl, c | 0x20)
+                    .map_err(|e| (e, 0))?;
+            }
+            let h2b = self.ecms_read_lo(ch.hoctl2).map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.hoctl2, h2b & !0x04)
+                .map_err(|e| (e, 0))?;
+        } else {
+            // Standalone Read start
+            self.ecms_write_lo(ch.hoctl2, 0x03).map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.trasla, addr8 | 0x01)
+                .map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.hosta, 0xFE).map_err(|e| (e, 0))?;
+            let start_cmd = if rd_out.len() == 1 { 0x7C } else { 0x5C };
+            self.ecms_write_lo(ch.hoctl, start_cmd)
+                .map_err(|e| (e, 0))?;
+        }
+
+        // Read phase (shared by standalone Read and Write-to-Read)
+        let total = rd_out.len();
+        for i in 0..total {
+            let rem = total - i;
+            let st = match self.ec_i2c_poll_hosta(ch.hosta, BYTE_TIMEOUT_US) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.ec_i2c_abort(ch, true);
+                    return Err((e, 0));
+                }
+            };
+            if (st & 0x7C) != 0 {
+                self.ec_i2c_abort(ch, true);
+                return Err((EppError::I2cBusError, st));
+            }
+            rd_out[i] = self.ecms_read_lo(ch.hobdb).map_err(|e| (e, 0))?;
+            if rem == 1 {
+                let h2 = self.ecms_read_lo(ch.hoctl2).map_err(|e| (e, 0))?;
+                self.ecms_write_lo(ch.hoctl2, h2 & !0x02)
+                    .map_err(|e| (e, 0))?;
+            } else if rem == 2 {
+                let c = self.ecms_read_lo(ch.hoctl).map_err(|e| (e, 0))?;
+                self.ecms_write_lo(ch.hoctl, c | 0x20)
+                    .map_err(|e| (e, 0))?;
+            }
+            let cur = self.ecms_read_lo(ch.hosta).map_err(|e| (e, 0))?;
+            self.ecms_write_lo(ch.hosta, cur | 0x80)
+                .map_err(|e| (e, 0))?;
+        }
+
+        // Final cleanup (clear I2C_EN & BDS)
+        let h2 = self.ecms_read_lo(ch.hoctl2).map_err(|e| (e, 0))?;
+        self.ecms_write_lo(ch.hoctl2, h2 & !0x02)
+            .map_err(|e| (e, 0))?;
+        let cur = self.ecms_read_lo(ch.hosta).map_err(|e| (e, 0))?;
+        self.ecms_write_lo(ch.hosta, cur | 0x80)
+            .map_err(|e| (e, 0))?;
         Ok(())
     }
 }

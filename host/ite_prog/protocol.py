@@ -51,6 +51,7 @@ CMD_EPP_DATA_READ = 0x13
 CMD_EPP_DATA_WRITE = 0x14
 CMD_SPI_FOLLOW_AAI_PROG = 0x20
 CMD_SPI_FOLLOW_PAGE_PROG = 0x21
+CMD_EC_I2C_XFER = 0x22
 CMD_ENTER_BOOTSEL = 0x30
 
 STATUS_MESSAGES: Dict[int, str] = {
@@ -63,13 +64,17 @@ STATUS_MESSAGES: Dict[int, str] = {
     0x06: "Unknown firmware command",
     0x07: "Invalid command payload length",
     0x08: "SPI flash busy (WIP) polling timed out",
+    0x09: "EC I2C bus error / NACK",
+    0x0A: "EC I2C byte-done timeout",
+    0x0B: "Invalid EC I2C channel (must be 0..5)",
 }
 
 
 class ProtocolError(RuntimeError):
-    def __init__(self, message: str, status: Optional[int] = None):
+    def __init__(self, message: str, status: Optional[int] = None, payload: bytes = b""):
         super().__init__(message)
         self.status = status
+        self.payload = payload
 
 
 @dataclass
@@ -381,7 +386,9 @@ class Rp2040Client:
 
         if status != 0x00:
             msg = STATUS_MESSAGES.get(status, f"Firmware error 0x{status:02X}")
-            raise ProtocolError(msg, status=status)
+            if status == 0x09 and resp_payload:
+                msg = f"{msg} (HOSTA=0x{resp_payload[0]:02X})"
+            raise ProtocolError(msg, status=status, payload=resp_payload)
 
         return resp_payload
 
@@ -453,6 +460,22 @@ class Rp2040Client:
             raise ValueError("Page program data length must be 1..256 bytes")
         hdr = bytes([(addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF])
         self._transact(CMD_SPI_FOLLOW_PAGE_PROG, hdr + data)
+
+    def ec_i2c_xfer(
+        self,
+        channel: int,
+        addr8: int,
+        wr_data: bytes = b"",
+        rd_len: int = 0,
+        ecms_3byte: bool = False,
+    ) -> bytes:
+        if not (0 <= channel <= 5):
+            raise ValueError(f"Invalid EC I2C channel {channel} (expected 0..5)")
+        if len(wr_data) > self.max_chunk or rd_len > self.max_chunk:
+            raise ValueError(f"EC I2C transfer length exceeds {self.max_chunk} bytes")
+        flags = 0x01 if ecms_3byte else 0x00
+        hdr = struct.pack("<BBBH", channel & 0xFF, addr8 & 0xFF, flags, rd_len)
+        return self._transact(CMD_EC_I2C_XFER, hdr + wr_data)
 
     def enter_bootsel(self) -> None:
         self._transact(CMD_ENTER_BOOTSEL)

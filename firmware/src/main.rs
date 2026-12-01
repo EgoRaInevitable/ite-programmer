@@ -49,6 +49,7 @@ const CMD_EPP_DATA_READ: u8 = 0x13;
 const CMD_EPP_DATA_WRITE: u8 = 0x14;
 const CMD_SPI_FOLLOW_AAI_PROG: u8 = 0x20;
 const CMD_SPI_FOLLOW_PAGE_PROG: u8 = 0x21;
+const CMD_EC_I2C_XFER: u8 = 0x22;
 const CMD_ENTER_BOOTSEL: u8 = 0x30;
 
 // YD-RP2040 / Pico onboard LED is GP25; only driven if GP25 is not mapped to target signals.
@@ -410,8 +411,8 @@ fn main() -> ! {
 fn handle_command(cmd: u8, payload: &[u8], engine: &mut EppEngine, tx_buf: &mut [u8]) {
     match cmd {
         CMD_PING => {
-            // Reply: "ITE-RP2040-V1" (13B) + max_chunk (u16 LE) + armed (u8)
-            let sig = b"ITE-RP2040-V1";
+            // Reply: "ITE-RP2040-V2" (13B) + max_chunk (u16 LE) + armed (u8)
+            let sig = b"ITE-RP2040-V2";
             tx_buf[..13].copy_from_slice(sig);
             tx_buf[13] = (MAX_PAYLOAD & 0xFF) as u8;
             tx_buf[14] = (MAX_PAYLOAD >> 8) as u8;
@@ -554,6 +555,33 @@ fn handle_command(cmd: u8, payload: &[u8], engine: &mut EppEngine, tx_buf: &mut 
             match engine.spi_follow_page_program(addr, &payload[3..]) {
                 Ok(()) => send_response(STATUS_OK, &[]),
                 Err(e) => send_response(e as u8, &[]),
+            }
+        }
+
+        CMD_EC_I2C_XFER => {
+            // [ch: u8, addr8: u8, flags: u8, rd_len_lo: u8, rd_len_hi: u8, wr_data...]
+            if payload.len() < 5 {
+                send_response(STATUS_BAD_LEN, &[]);
+                return;
+            }
+            let ch = payload[0];
+            let addr8 = payload[1];
+            let ecms_3byte = (payload[2] & 0x01) != 0;
+            let rd_len = u16::from_le_bytes([payload[3], payload[4]]) as usize;
+            let wr_data = &payload[5..];
+            if rd_len > MAX_PAYLOAD || wr_data.len() > MAX_PAYLOAD {
+                send_response(STATUS_BAD_LEN, &[]);
+                return;
+            }
+            match engine.ec_i2c_xfer(ch, addr8, ecms_3byte, wr_data, &mut tx_buf[..rd_len]) {
+                Ok(()) => send_response(STATUS_OK, &tx_buf[..rd_len]),
+                Err((e, hosta)) => {
+                    if e == epp::EppError::I2cBusError {
+                        send_response(e as u8, &[hosta]);
+                    } else {
+                        send_response(e as u8, &[]);
+                    }
+                }
             }
         }
 
