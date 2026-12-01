@@ -13,7 +13,7 @@ import struct
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 try:
     import fcntl
@@ -44,6 +44,9 @@ CMD_SET_PINMAP = 0x02
 CMD_RELEASE_PINS = 0x03
 CMD_PULSE_INIT = 0x04
 CMD_GET_PIN_STATES = 0x05
+CMD_SET_SMB_PINS = 0x06
+CMD_SMB_WAKE = 0x07
+CMD_SMB_SCAN = 0x08
 CMD_DBGR_READ_REG = 0x10
 CMD_DBGR_WRITE_REG = 0x11
 CMD_EPP_ADDR_WRITE = 0x12
@@ -54,19 +57,32 @@ CMD_SPI_FOLLOW_PAGE_PROG = 0x21
 CMD_EC_I2C_XFER = 0x22
 CMD_ENTER_BOOTSEL = 0x30
 
+TRANSPORT_NONE = 0
+TRANSPORT_EPP = 1
+TRANSPORT_SMB = 2
+TRANSPORT_NAMES: Dict[int, str] = {
+    TRANSPORT_NONE: "none",
+    TRANSPORT_EPP: "epp",
+    TRANSPORT_SMB: "smb",
+}
+
 STATUS_MESSAGES: Dict[int, str] = {
     0x00: "OK",
-    0x01: "Programmer pins are not armed (apply a pin mapping first)",
+    0x01: "Programmer pins are not armed (apply a pin mapping or SMB pins first)",
     0x02: "Invalid or duplicate GPIO pin mapping",
     0x03: "EPP timeout waiting for nWait (KSO9) LOW before cycle — check VSTBY power, GND, KSI4/KSI5 strap, and KSO9 wiring",
     0x04: "EPP timeout waiting for nWait (KSO9) HIGH ack — EC did not acknowledge strobe",
     0x05: "EPP timeout waiting for nWait (KSO9) LOW after strobe release",
-    0x06: "Unknown firmware command",
+    0x06: "Unknown firmware command (update RP2040 to latest UF2)",
     0x07: "Invalid command payload length",
     0x08: "SPI flash busy (WIP) polling timed out",
     0x09: "EC I2C bus error / NACK",
     0x0A: "EC I2C byte-done timeout",
     0x0B: "Invalid EC I2C channel (must be 0..5)",
+    0x0C: "DBGR/SMB address NACK — EC did not respond at 0x5A/0x35 (check SDA/SCL/GND, VSTBY power, run Wake waveform, and ensure connected to EC SMBus debug channel)",
+    0x0D: "DBGR/SMB data byte NACK from EC",
+    0x0E: "DBGR/SMB clock-stretch timeout — SCL held low (check power, GND, or shorted SCL line)",
+    0x0F: "DBGR/SMB bus stuck — SDA held low (check wiring, pull-ups, and target power)",
 }
 
 
@@ -91,6 +107,11 @@ class PingInfo:
     firmware_id: str
     max_chunk: int
     armed: bool
+    transport: int = TRANSPORT_NONE
+
+    @property
+    def transport_name(self) -> str:
+        return TRANSPORT_NAMES.get(self.transport, "unknown")
 
 
 @dataclass
@@ -98,6 +119,7 @@ class PinStates:
     gpio_mask: int
     armed: bool
     raw_pinmap: bytes
+    transport: int = TRANSPORT_NONE
 
     def signal_levels(self) -> Dict[str, Optional[int]]:
         levels: Dict[str, Optional[int]] = {}
@@ -108,6 +130,17 @@ class PinStates:
             else:
                 levels[name] = (self.gpio_mask >> pin) & 1
         return levels
+
+    def smb_levels(self) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
+        """Return {'SCL': (gpio, level), 'SDA': (gpio, level)} when in SMB mode."""
+        out: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+        for idx, name in ((0, "SCL"), (1, "SDA")):
+            pin = self.raw_pinmap[idx]
+            if pin == PIN_UNUSED or pin > 29:
+                out[name] = (None, None)
+            else:
+                out[name] = (pin, (self.gpio_mask >> pin) & 1)
+        return out
 
 
 def _read_sysfs_text(path: Path) -> Optional[str]:
@@ -398,8 +431,9 @@ class Rp2040Client:
             raise ProtocolError(f"Unexpected PING payload length: {len(data)}")
         fw_id = data[:13].decode("ascii", errors="replace")
         max_chunk, armed = struct.unpack("<HB", data[13:16])
+        transport = data[16] if len(data) >= 17 else (TRANSPORT_EPP if armed else TRANSPORT_NONE)
         self.max_chunk = max_chunk
-        return PingInfo(firmware_id=fw_id, max_chunk=max_chunk, armed=bool(armed))
+        return PingInfo(firmware_id=fw_id, max_chunk=max_chunk, armed=bool(armed), transport=transport)
 
     def set_pinmap(self, pinmap: PinMap) -> None:
         wire = pinmap.to_wire_bytes()
@@ -409,6 +443,44 @@ class Rp2040Client:
             max(1, min(5000, pinmap.timeout_ms)),
         )
         self._transact(CMD_SET_PINMAP, wire + extra)
+
+    def set_smb_pins(
+        self,
+        scl_gpio: int,
+        sda_gpio: int,
+        freq_khz: int = 400,
+        timeout_ms: int = 50,
+        internal_pullup: bool = True,
+    ) -> None:
+        if not (0 <= scl_gpio <= 29 and 0 <= sda_gpio <= 29) or scl_gpio == sda_gpio:
+            raise ValueError(f"Invalid SMBus GPIO pair: SCL=GP{scl_gpio}, SDA=GP{sda_gpio}")
+        flags = 0x01 if internal_pullup else 0x00
+        payload = struct.pack(
+            "<BBHHB",
+            scl_gpio,
+            sda_gpio,
+            max(10, min(1000, freq_khz)),
+            max(5, min(5000, timeout_ms)),
+            flags,
+        )
+        self._transact(CMD_SET_SMB_PINS, payload)
+
+    def smb_wake(
+        self,
+        duration_ms: int = 50,
+        step_qtr_us: int = 5,
+        push_pull: Optional[bool] = None,
+    ) -> None:
+        dur = max(15, min(500, duration_ms))
+        if push_pull is None:
+            self._transact(CMD_SMB_WAKE, struct.pack("<HB", dur, max(3, min(40, step_qtr_us))))
+        else:
+            flags = 0x01 if push_pull else 0x00
+            self._transact(CMD_SMB_WAKE, struct.pack("<HBB", dur, max(3, min(40, step_qtr_us)), flags))
+
+    def smb_scan(self) -> List[int]:
+        """Scan 7-bit I2C addresses 0x08..0x77 on the armed RP2040 SMB pins."""
+        return list(self._transact(CMD_SMB_SCAN))
 
     def release_pins(self) -> None:
         self._transact(CMD_RELEASE_PINS)
@@ -421,7 +493,13 @@ class Rp2040Client:
         if len(data) < 20:
             raise ProtocolError("Short GET_PIN_STATES reply")
         gpio_mask, armed = struct.unpack("<IB", data[:5])
-        return PinStates(gpio_mask=gpio_mask, armed=bool(armed), raw_pinmap=data[5:20])
+        transport = data[20] if len(data) >= 21 else (TRANSPORT_EPP if armed else TRANSPORT_NONE)
+        return PinStates(
+            gpio_mask=gpio_mask,
+            armed=bool(armed),
+            raw_pinmap=data[5:20],
+            transport=transport,
+        )
 
     def dbgr_read_reg(self, reg: int) -> int:
         return self._transact(CMD_DBGR_READ_REG, bytes([reg & 0xFF]))[0]

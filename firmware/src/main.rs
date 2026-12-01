@@ -2,6 +2,7 @@
 #![no_main]
 
 mod epp;
+mod smb;
 
 use core::cell::RefCell;
 use core::ptr::write_volatile;
@@ -42,6 +43,9 @@ const CMD_SET_PINMAP: u8 = 0x02;
 const CMD_RELEASE_PINS: u8 = 0x03;
 const CMD_PULSE_INIT: u8 = 0x04;
 const CMD_GET_PIN_STATES: u8 = 0x05;
+const CMD_SET_SMB_PINS: u8 = 0x06;
+const CMD_SMB_WAKE: u8 = 0x07;
+const CMD_SMB_SCAN: u8 = 0x08;
 const CMD_DBGR_READ_REG: u8 = 0x10;
 const CMD_DBGR_WRITE_REG: u8 = 0x11;
 const CMD_EPP_ADDR_WRITE: u8 = 0x12;
@@ -116,7 +120,7 @@ static TX_RING: Mutex<RefCell<RingBuf>> = Mutex::new(RefCell::new(RingBuf::new()
 static BOOTSEL_REQ: AtomicBool = AtomicBool::new(false);
 
 fn set_status_led(engine: &EppEngine, on: bool) {
-    if engine.armed && engine.pinmap.uses_gpio(STATUS_LED_GPIO) {
+    if engine.uses_gpio(STATUS_LED_GPIO) {
         return;
     }
     let mask = 1u32 << STATUS_LED_GPIO;
@@ -411,13 +415,14 @@ fn main() -> ! {
 fn handle_command(cmd: u8, payload: &[u8], engine: &mut EppEngine, tx_buf: &mut [u8]) {
     match cmd {
         CMD_PING => {
-            // Reply: "ITE-RP2040-V2" (13B) + max_chunk (u16 LE) + armed (u8)
-            let sig = b"ITE-RP2040-V2";
+            // Reply: "ITE-RP2040-V3" (13B) + max_chunk (u16 LE) + armed (u8) + transport (u8)
+            let sig = b"ITE-RP2040-V3";
             tx_buf[..13].copy_from_slice(sig);
             tx_buf[13] = (MAX_PAYLOAD & 0xFF) as u8;
             tx_buf[14] = (MAX_PAYLOAD >> 8) as u8;
             tx_buf[15] = if engine.armed { 1 } else { 0 };
-            send_response(STATUS_OK, &tx_buf[..16]);
+            tx_buf[16] = engine.transport as u8;
+            send_response(STATUS_OK, &tx_buf[..17]);
         }
 
         CMD_SET_PINMAP => {
@@ -467,8 +472,74 @@ fn handle_command(cmd: u8, payload: &[u8], engine: &mut EppEngine, tx_buf: &mut 
             let gpio_in = engine.read_all_gpios().to_le_bytes();
             tx_buf[0..4].copy_from_slice(&gpio_in);
             tx_buf[4] = if engine.armed { 1 } else { 0 };
-            tx_buf[5..20].copy_from_slice(&engine.pinmap.to_bytes());
-            send_response(STATUS_OK, &tx_buf[..20]);
+            tx_buf[5..20].copy_from_slice(&engine.pin_state_bytes());
+            tx_buf[20] = engine.transport as u8;
+            send_response(STATUS_OK, &tx_buf[..21]);
+        }
+
+        CMD_SET_SMB_PINS => {
+            // [scl_gpio: u8, sda_gpio: u8, freq_khz: u16 LE, timeout_ms: u16 LE, flags: u8]
+            if payload.len() != 2 && payload.len() != 7 {
+                send_response(STATUS_BAD_LEN, &[]);
+                return;
+            }
+            let scl = payload[0];
+            let sda = payload[1];
+            let freq_khz = if payload.len() == 7 {
+                u16::from_le_bytes([payload[2], payload[3]])
+            } else {
+                400
+            };
+            let timeout_ms = if payload.len() == 7 {
+                u16::from_le_bytes([payload[4], payload[5]])
+            } else {
+                50
+            };
+            let pullup = if payload.len() == 7 {
+                (payload[6] & 0x01) != 0
+            } else {
+                true
+            };
+            match engine.arm_smb(scl, sda, freq_khz, timeout_ms, pullup) {
+                Ok(()) => {
+                    set_status_led(engine, true);
+                    send_response(STATUS_OK, &[]);
+                }
+                Err(e) => {
+                    set_status_led(engine, false);
+                    send_response(e as u8, &[]);
+                }
+            }
+        }
+
+        CMD_SMB_WAKE => {
+            // Optional payload: [dur_ms: u16 LE] or [dur_ms: u16 LE, step_qtr_us: u8, flags: u8]
+            let dur_ms = if payload.len() >= 2 {
+                u16::from_le_bytes([payload[0], payload[1]])
+            } else {
+                50
+            };
+            let step_qtr_us = if payload.len() >= 3 && payload[2] > 0 {
+                payload[2]
+            } else {
+                5 // 1.25 us/step = 100 kHz SCL / 200 kHz SDA
+            };
+            let push_pull = if payload.len() >= 4 {
+                (payload[3] & 0x01) != 0
+            } else {
+                engine.smb.internal_pullup // Push-pull in 3.3V mode, open-drain in 1.8V mode
+            };
+            match engine.smb_wake(dur_ms, step_qtr_us, push_pull) {
+                Ok(()) => send_response(STATUS_OK, &[]),
+                Err(e) => send_response(e as u8, &[]),
+            }
+        }
+
+        CMD_SMB_SCAN => {
+            match engine.smb_scan(&mut tx_buf[..112]) {
+                Ok(n) => send_response(STATUS_OK, &tx_buf[..n]),
+                Err(e) => send_response(e as u8, &[]),
+            }
         }
 
         CMD_DBGR_READ_REG => {
@@ -498,7 +569,7 @@ fn handle_command(cmd: u8, payload: &[u8], engine: &mut EppEngine, tx_buf: &mut 
                 send_response(STATUS_BAD_LEN, &[]);
                 return;
             }
-            match engine.epp_write(true, payload) {
+            match engine.dbgr_addr_write(payload[0]) {
                 Ok(()) => send_response(STATUS_OK, &[]),
                 Err(e) => send_response(e as u8, &[]),
             }
@@ -514,7 +585,7 @@ fn handle_command(cmd: u8, payload: &[u8], engine: &mut EppEngine, tx_buf: &mut 
                 send_response(STATUS_BAD_LEN, &[]);
                 return;
             }
-            match engine.epp_read(false, &mut tx_buf[..len]) {
+            match engine.dbgr_data_read(&mut tx_buf[..len]) {
                 Ok(()) => send_response(STATUS_OK, &tx_buf[..len]),
                 Err(e) => send_response(e as u8, &[]),
             }
@@ -525,7 +596,7 @@ fn handle_command(cmd: u8, payload: &[u8], engine: &mut EppEngine, tx_buf: &mut 
                 send_response(STATUS_BAD_LEN, &[]);
                 return;
             }
-            match engine.epp_write(false, payload) {
+            match engine.dbgr_data_write(payload) {
                 Ok(()) => send_response(STATUS_OK, &[]),
                 Err(e) => send_response(e as u8, &[]),
             }

@@ -1,3 +1,3 @@
-"""ITE EC & USB-PD (DBGR/KBS + EC I2C Bridge) Programmer host library and GUI."""
+"""ITE EC & USB-PD (DBGR/EPP + DBGR/SMB + EC I2C Bridge) Programmer host library and GUI."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

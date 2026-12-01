@@ -35,7 +35,13 @@ from .pinmap import (  # noqa: E402
     SIGNAL_NAMES,
     PinMap,
 )
-from .protocol import DeviceInfo, Rp2040Client, list_serial_devices  # noqa: E402
+from .protocol import (  # noqa: E402
+    DeviceInfo,
+    ProtocolError,
+    Rp2040Client,
+    TRANSPORT_SMB,
+    list_serial_devices,
+)
 
 CONFIG_DIR = Path.home() / ".config" / "ite_programmer"
 STATE_FILE = CONFIG_DIR / "state.json"
@@ -102,6 +108,16 @@ PD_FLASH_SIZES: List[Tuple[str, int]] = [
 PD_ERASE_MODES: List[Tuple[str, str]] = [
     ("Full Chip Erase (0x07 — Recommended)", "chip"),
     ("1 KiB Sector Erase (0x06)", "sector"),
+]
+
+SMB_FREQS: List[Tuple[str, int]] = [
+    ("400 kHz (Fast — Recommended)", 400),
+    ("100 kHz (Standard)", 100),
+    ("50 kHz (Slow / Long Wires)", 50),
+]
+
+SMB_GPIO_CHOICES: List[Tuple[str, Optional[int]]] = [("Unassigned", None)] + [
+    (f"GPIO {g:2d} (GP{g})", g) for g in range(0, MAX_GPIO + 1)
 ]
 
 CUSTOM_CSS = b"""
@@ -189,6 +205,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.current_profile_path: Optional[Path] = None
         self._updating_dropdowns = False
         self._updating_pd_addr = False
+        self._updating_smb_pins = False
 
         self._ports: List[DeviceInfo] = []
         self._signal_choices: List[Tuple[str, str]] = [("Unassigned", "")] + [
@@ -206,6 +223,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._refresh_ports()
         self._restore_last_state()
         self._update_pinmap_status()
+        self._update_smb_status()
         self._update_controls()
 
         self.connect("close-request", self._on_close_request)
@@ -219,7 +237,7 @@ class MainWindow(Adw.ApplicationWindow):
         header = Adw.HeaderBar()
         title_w = Adw.WindowTitle(
             title="ITE EC & PD Programmer",
-            subtitle="RP2040 IEEE-1284 EPP / DBGR + EC I2C Bridge Flasher",
+            subtitle="RP2040 DBGR/EPP (KBS) + DBGR/SMB (I2C) + EC I2C Bridge Flasher",
         )
         header.set_title_widget(title_w)
 
@@ -278,9 +296,25 @@ class MainWindow(Adw.ApplicationWindow):
         return card
 
     def _build_pinmap_panel(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer.set_margin_end(6)
+
+        self.transport_stack = Adw.ViewStack()
+        self.transport_stack.add_titled(self._build_epp_transport_tab(), "epp", "DBGR/EPP (KBS)")
+        self.transport_stack.add_titled(self._build_smb_transport_tab(), "smb", "DBGR/SMB (I2C)")
+        self.transport_stack.connect("notify::visible-child-name", lambda _s, _p: self._on_transport_changed())
+
+        t_switcher = Adw.ViewSwitcher()
+        t_switcher.set_stack(self.transport_stack)
+        t_switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+        outer.append(t_switcher)
+        outer.append(self.transport_stack)
+        return outer
+
+    def _build_epp_transport_tab(self) -> Gtk.Widget:
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         card.add_css_class("card-box")
-        card.set_margin_end(6)
+        card.set_vexpand(True)
 
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         title = Gtk.Label(label="GPIO Pin Mapping (RP2040 → ITE KBS)")
@@ -391,6 +425,123 @@ class MainWindow(Adw.ApplicationWindow):
         self.inspect_btn.connect("clicked", lambda _b: self._inspect_pins())
         arm_row.append(self.inspect_btn)
         card.append(arm_row)
+
+        return card
+
+    def _build_smb_transport_tab(self) -> Gtk.Widget:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.add_css_class("card-box")
+        card.set_vexpand(True)
+
+        title = Gtk.Label(label="2-Wire DBGR/SMB (Open-Drain I2C)", xalign=0.0)
+        title.add_css_class("section-title")
+        card.append(title)
+
+        note = Gtk.Label(
+            label=(
+                "Connect ANY two free RP2040 GPIOs (GP0–GP29) to the target EC's "
+                "SMBus debug SCL & SDA pins (commonly exposed on the battery connector) "
+                "plus common GND. Pure open-drain bit-bang supports the ITE 100/200 kHz "
+                "wake waveform and clock stretching—no fixed hardware I2C pins required.\n\n"
+                "Note: If a 15-pin KBS cable is still attached, arming SMB automatically "
+                "releases all KBS pins to Hi-Z."
+            ),
+            xalign=0.0,
+        )
+        note.add_css_class("dim-note")
+        note.set_wrap(True)
+        card.append(note)
+
+        gpio_labels = [lbl for lbl, _g in SMB_GPIO_CHOICES]
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+
+        self.smb_scl_dd = Gtk.DropDown.new_from_strings(gpio_labels)
+        self.smb_scl_dd.set_hexpand(True)
+        self.smb_scl_dd.connect("notify::selected", self._on_smb_pin_changed, "scl")
+
+        self.smb_sda_dd = Gtk.DropDown.new_from_strings(gpio_labels)
+        self.smb_sda_dd.set_hexpand(True)
+        self.smb_sda_dd.connect("notify::selected", self._on_smb_pin_changed, "sda")
+
+        self.smb_freq_dd = Gtk.DropDown.new_from_strings([f[0] for f in SMB_FREQS])
+        self.smb_freq_dd.set_hexpand(True)
+
+        self.smb_wake_spin = Gtk.SpinButton.new_with_range(15, 500, 5)
+        self.smb_wake_spin.set_value(50)
+
+        self.smb_timeout_spin = Gtk.SpinButton.new_with_range(10, 2000, 10)
+        self.smb_timeout_spin.set_value(50)
+
+        for r, (label, widget) in enumerate(
+            [
+                ("SCL (SMCLK) GPIO:", self.smb_scl_dd),
+                ("SDA (SMDAT) GPIO:", self.smb_sda_dd),
+                ("I2C Clock Rate:", self.smb_freq_dd),
+                ("Wake Waveform (ms):", self.smb_wake_spin),
+                ("Stretch Timeout (ms):", self.smb_timeout_spin),
+            ]
+        ):
+            kl = Gtk.Label(label=label, xalign=0.0)
+            grid.attach(kl, 0, r, 1, 1)
+            grid.attach(widget, 1, r, 1, 1)
+        card.append(grid)
+
+        self.smb_pullup_chk = Gtk.CheckButton(
+            label="Enable weak RP2040 internal pull-ups (uncheck for 1.8 V buses)"
+        )
+        self.smb_pullup_chk.set_active(True)
+        card.append(self.smb_pullup_chk)
+
+        self.smb_autowake_chk = Gtk.CheckButton(
+            label="Auto-send DBGR/SMB wake waveform before probe/dump/flash"
+        )
+        self.smb_autowake_chk.set_active(True)
+        card.append(self.smb_autowake_chk)
+
+        badge_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.smb_scl_badge = Gtk.Label(label="SCL: —")
+        self.smb_scl_badge.set_hexpand(True)
+        self.smb_sda_badge = Gtk.Label(label="SDA: —")
+        self.smb_sda_badge.set_hexpand(True)
+        badge_row.append(self.smb_scl_badge)
+        badge_row.append(self.smb_sda_badge)
+        card.append(badge_row)
+
+        self.smb_status_lbl = Gtk.Label(label="", xalign=0.0)
+        self.smb_status_lbl.add_css_class("dim-note")
+        self.smb_status_lbl.set_wrap(True)
+        card.append(self.smb_status_lbl)
+
+        spacer = Gtk.Box()
+        spacer.set_vexpand(True)
+        card.append(spacer)
+
+        btn_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.smb_arm_btn = Gtk.Button(label="Arm SMB Pins")
+        self.smb_arm_btn.add_css_class("suggested-action")
+        self.smb_arm_btn.connect("clicked", lambda _b: self._arm_smb_pins())
+        btn_row1.append(self.smb_arm_btn)
+
+        self.smb_wake_btn = Gtk.Button(label="Send Wake Waveform")
+        self.smb_wake_btn.set_tooltip_text("Emit 100 kHz SCL / 200 kHz SDA ITE DBGR/SMB activation waveform")
+        self.smb_wake_btn.connect("clicked", lambda _b: self._smb_wake_only())
+        btn_row1.append(self.smb_wake_btn)
+        card.append(btn_row1)
+
+        btn_row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.smb_release_btn = Gtk.Button(label="Release (Hi-Z)")
+        self.smb_release_btn.connect("clicked", lambda _b: self._release_pins())
+        btn_row2.append(self.smb_release_btn)
+
+        self.smb_inspect_btn = Gtk.Button(label="Read Pin Levels")
+        self.smb_inspect_btn.connect("clicked", lambda _b: self._inspect_pins())
+        btn_row2.append(self.smb_inspect_btn)
+
+        self.smb_scan_btn = Gtk.Button(label="Scan SMB Bus")
+        self.smb_scan_btn.set_tooltip_text("Scan 7-bit I2C addresses (0x08–0x77) directly on SCL/SDA")
+        self.smb_scan_btn.connect("clicked", lambda _b: self._smb_scan_bus())
+        btn_row2.append(self.smb_scan_btn)
+        card.append(btn_row2)
 
         return card
 
@@ -753,9 +904,19 @@ class MainWindow(Adw.ApplicationWindow):
     def _save_last_state(self) -> None:
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            scl = SMB_GPIO_CHOICES[self.smb_scl_dd.get_selected()][1]
+            sda = SMB_GPIO_CHOICES[self.smb_sda_dd.get_selected()][1]
             STATE_FILE.write_text(
                 json.dumps(
-                    {"last_profile": str(self.current_profile_path) if self.current_profile_path else None},
+                    {
+                        "last_profile": str(self.current_profile_path) if self.current_profile_path else None,
+                        "transport": self.transport_stack.get_visible_child_name() or "epp",
+                        "smb_scl": scl,
+                        "smb_sda": sda,
+                        "smb_freq_idx": self.smb_freq_dd.get_selected(),
+                        "smb_wake_ms": int(self.smb_wake_spin.get_value()),
+                        "smb_pullup": self.smb_pullup_chk.get_active(),
+                    },
                     indent=2,
                 )
                 + "\n",
@@ -773,8 +934,136 @@ class MainWindow(Adw.ApplicationWindow):
             if prof and Path(prof).exists():
                 self._apply_pinmap_to_ui(PinMap.load_json(prof), Path(prof))
                 self._log(f"Loaded last profile: {prof}")
+            self._updating_smb_pins = True
+            try:
+                scl = data.get("smb_scl")
+                sda = data.get("smb_sda")
+                if isinstance(scl, int) and 0 <= scl <= MAX_GPIO:
+                    self.smb_scl_dd.set_selected(scl + 1)
+                if isinstance(sda, int) and 0 <= sda <= MAX_GPIO:
+                    self.smb_sda_dd.set_selected(sda + 1)
+                freq_idx = data.get("smb_freq_idx")
+                if isinstance(freq_idx, int) and 0 <= freq_idx < len(SMB_FREQS):
+                    self.smb_freq_dd.set_selected(freq_idx)
+                wake_ms = data.get("smb_wake_ms")
+                if isinstance(wake_ms, int) and 15 <= wake_ms <= 500:
+                    self.smb_wake_spin.set_value(wake_ms)
+                if isinstance(data.get("smb_pullup"), bool):
+                    self.smb_pullup_chk.set_active(data["smb_pullup"])
+            finally:
+                self._updating_smb_pins = False
+            tr = data.get("transport")
+            if tr in ("epp", "smb"):
+                self.transport_stack.set_visible_child_name(tr)
         except Exception as exc:
             self._log(f"Could not restore last profile: {exc}")
+
+    # --- DBGR/SMB Transport UI Logic ---
+
+    def _active_transport_name(self) -> str:
+        return self.transport_stack.get_visible_child_name() or "epp"
+
+    def _on_transport_changed(self) -> None:
+        self._update_smb_status()
+        self._update_controls()
+        self._save_last_state()
+
+    def _on_smb_pin_changed(self, dd: Gtk.DropDown, _pspec, which: str) -> None:
+        if self._updating_smb_pins:
+            return
+        sel = dd.get_selected()
+        if sel > 0:
+            other = self.smb_sda_dd if which == "scl" else self.smb_scl_dd
+            if other.get_selected() == sel:
+                self._updating_smb_pins = True
+                try:
+                    other.set_selected(0)
+                finally:
+                    self._updating_smb_pins = False
+        self._update_smb_status()
+        self._update_controls()
+        self._save_last_state()
+
+    def _get_smb_pins(self) -> Tuple[Optional[int], Optional[int]]:
+        scl = SMB_GPIO_CHOICES[self.smb_scl_dd.get_selected()][1]
+        sda = SMB_GPIO_CHOICES[self.smb_sda_dd.get_selected()][1]
+        return scl, sda
+
+    def _update_smb_status(self) -> bool:
+        scl, sda = self._get_smb_pins()
+        for badge, name, pin in (
+            (self.smb_scl_badge, "SCL", scl),
+            (self.smb_sda_badge, "SDA", sda),
+        ):
+            for cls in ("badge-ok", "badge-missing"):
+                badge.remove_css_class(cls)
+            if pin is not None:
+                badge.set_label(f"{name}: GP{pin}")
+                badge.add_css_class("badge-ok")
+            else:
+                badge.set_label(f"{name}: —")
+                badge.add_css_class("badge-missing")
+
+        if scl is None or sda is None:
+            self.smb_status_lbl.set_label("Select two distinct RP2040 GPIOs for SCL and SDA.")
+            return False
+        if scl == sda:
+            self.smb_status_lbl.set_label("SCL and SDA cannot use the same GPIO pin.")
+            return False
+        freq = SMB_FREQS[self.smb_freq_dd.get_selected()][1]
+        self.smb_status_lbl.set_label(f"Ready: DBGR/SMB open-drain on GP{scl} (SCL) & GP{sda} (SDA) @ {freq} kHz.")
+        return True
+
+    def _snapshot_transport(self) -> Tuple[str, object]:
+        """Capture active transport configuration on the GTK main thread for background workers."""
+        if self._active_transport_name() == "smb":
+            scl, sda = self._get_smb_pins()
+            if scl is None or sda is None or scl == sda:
+                raise ValueError("Select two distinct GPIOs for DBGR/SMB SCL and SDA.")
+            return (
+                "smb",
+                (
+                    scl,
+                    sda,
+                    SMB_FREQS[self.smb_freq_dd.get_selected()][1],
+                    int(self.smb_timeout_spin.get_value()),
+                    self.smb_pullup_chk.get_active(),
+                    self.smb_autowake_chk.get_active(),
+                    int(self.smb_wake_spin.get_value()),
+                ),
+            )
+        return ("epp", self._build_pinmap_from_ui())
+
+    def _prepare_transport(self, client: Rp2040Client, transport_cfg: Tuple[str, object]) -> None:
+        """Arm the selected transport (EPP or SMB + optional wake) from a background thread."""
+        mode, payload = transport_cfg
+        if mode == "epp":
+            assert isinstance(payload, PinMap)
+            client.set_pinmap(payload)
+            return
+
+        scl, sda, freq_khz, timeout_ms, pullup, auto_wake, wake_ms = payload  # type: ignore[misc]
+        client.set_smb_pins(scl, sda, freq_khz=freq_khz, timeout_ms=timeout_ms, internal_pullup=pullup)
+        if auto_wake:
+            already_awake = False
+            try:
+                cid, _ = IteDbgr(client).read_chip_id()
+                if cid not in (0x0000, 0xFFFF):
+                    already_awake = True
+            except ProtocolError:
+                pass
+            if not already_awake:
+                for step_qtr, label in ((5, "100/200 kHz"), (10, "50/100 kHz")):
+                    self._emit_log(
+                        f"Sending DBGR/SMB wake waveform ({wake_ms} ms @ {label}) on GP{scl}/GP{sda}…"
+                    )
+                    client.smb_wake(wake_ms, step_qtr_us=step_qtr)
+                    try:
+                        cid, _ = IteDbgr(client).read_chip_id()
+                        if cid not in (0x0000, 0xFFFF):
+                            break
+                    except ProtocolError:
+                        continue
 
     # --- Pin Mapping Logic ---
 
@@ -1008,6 +1297,10 @@ class MainWindow(Adw.ApplicationWindow):
         connected = self.client is not None
         busy = self._busy
         pinmap_ok = not self._build_pinmap_from_ui().validate()
+        scl, sda = self._get_smb_pins()
+        smb_ok = scl is not None and sda is not None and scl != sda
+        is_smb = self._active_transport_name() == "smb"
+        transport_ok = smb_ok if is_smb else pinmap_ok
 
         self.port_dropdown.set_sensitive(not connected and not busy)
         self.refresh_btn.set_sensitive(not connected and not busy)
@@ -1018,21 +1311,27 @@ class MainWindow(Adw.ApplicationWindow):
         self.release_btn.set_sensitive(connected and not busy)
         self.inspect_btn.set_sensitive(connected and not busy)
 
-        self.probe_btn.set_sensitive(connected and not busy and pinmap_ok)
-        self.pulse_init_btn.set_sensitive(connected and not busy and pinmap_ok)
-        self.dump_btn.set_sensitive(connected and not busy and pinmap_ok)
+        self.smb_arm_btn.set_sensitive(connected and not busy and smb_ok)
+        self.smb_wake_btn.set_sensitive(connected and not busy and smb_ok)
+        self.smb_scan_btn.set_sensitive(connected and not busy and smb_ok)
+        self.smb_release_btn.set_sensitive(connected and not busy)
+        self.smb_inspect_btn.set_sensitive(connected and not busy)
+
+        self.probe_btn.set_sensitive(connected and not busy and transport_ok)
+        self.pulse_init_btn.set_sensitive(connected and not busy and (not is_smb) and pinmap_ok)
+        self.dump_btn.set_sensitive(connected and not busy and transport_ok)
         self.flash_btn.set_sensitive(
-            connected and not busy and pinmap_ok and self.selected_firmware_path is not None
+            connected and not busy and transport_ok and self.selected_firmware_path is not None
         )
 
         pd_addr_ok = self._parse_pd_addr8() is not None
-        self.pd_scan_btn.set_sensitive(connected and not busy and pinmap_ok)
-        self.pd_probe_btn.set_sensitive(connected and not busy and pinmap_ok and pd_addr_ok)
-        self.pd_dump_btn.set_sensitive(connected and not busy and pinmap_ok and pd_addr_ok)
+        self.pd_scan_btn.set_sensitive(connected and not busy and transport_ok)
+        self.pd_probe_btn.set_sensitive(connected and not busy and transport_ok and pd_addr_ok)
+        self.pd_dump_btn.set_sensitive(connected and not busy and transport_ok and pd_addr_ok)
         self.pd_flash_btn.set_sensitive(
             connected
             and not busy
-            and pinmap_ok
+            and transport_ok
             and pd_addr_ok
             and self.selected_pd_firmware_path is not None
         )
@@ -1127,11 +1426,89 @@ class MainWindow(Adw.ApplicationWindow):
         except Exception as exc:
             self._show_alert("Pulse nInit Failed", str(exc))
 
+    def _arm_smb_pins(self) -> None:
+        if not self.client:
+            return
+        scl, sda = self._get_smb_pins()
+        if scl is None or sda is None or scl == sda:
+            self._show_alert("Invalid SMBus Pins", "Select two distinct RP2040 GPIOs for SCL and SDA.")
+            return
+        freq = SMB_FREQS[self.smb_freq_dd.get_selected()][1]
+        timeout_ms = int(self.smb_timeout_spin.get_value())
+        pullup = self.smb_pullup_chk.get_active()
+        try:
+            self.client.set_smb_pins(scl, sda, freq_khz=freq, timeout_ms=timeout_ms, internal_pullup=pullup)
+            self._save_last_state()
+            self._log(
+                f"DBGR/SMB armed on GP{scl} (SCL) & GP{sda} (SDA) @ {freq} kHz "
+                f"(internal pull-ups={'ON' if pullup else 'OFF'}). Click 'Send Wake Waveform' or 'Probe'."
+            )
+        except Exception as exc:
+            self._show_alert("Arm SMB Pins Failed", str(exc))
+
+    def _smb_wake_only(self) -> None:
+        if not self.client:
+            return
+        scl, sda = self._get_smb_pins()
+        if scl is None or sda is None or scl == sda:
+            self._show_alert("Invalid SMBus Pins", "Select two distinct RP2040 GPIOs for SCL and SDA.")
+            return
+        freq = SMB_FREQS[self.smb_freq_dd.get_selected()][1]
+        timeout_ms = int(self.smb_timeout_spin.get_value())
+        pullup = self.smb_pullup_chk.get_active()
+        wake_ms = int(self.smb_wake_spin.get_value())
+        try:
+            self.client.set_smb_pins(scl, sda, freq_khz=freq, timeout_ms=timeout_ms, internal_pullup=pullup)
+            self.client.smb_wake(wake_ms)
+            self._log(
+                f"Sent DBGR/SMB wake waveform ({wake_ms} ms) on GP{scl} (SCL) & GP{sda} (SDA). "
+                "Click 'Probe / Identify Chip' to verify EC response."
+            )
+        except Exception as exc:
+            self._show_alert("DBGR/SMB Wake Failed", str(exc))
+
+    def _smb_scan_bus(self) -> None:
+        if not self.client:
+            return
+        scl, sda = self._get_smb_pins()
+        if scl is None or sda is None or scl == sda:
+            self._show_alert("Invalid SMBus Pins", "Select two distinct RP2040 GPIOs for SCL and SDA.")
+            return
+        freq = SMB_FREQS[self.smb_freq_dd.get_selected()][1]
+        timeout_ms = int(self.smb_timeout_spin.get_value())
+        pullup = self.smb_pullup_chk.get_active()
+        client = self.client
+
+        def job():
+            client.set_smb_pins(scl, sda, freq_khz=freq, timeout_ms=timeout_ms, internal_pullup=pullup)
+            return client.smb_scan()
+
+        def done(hits) -> None:
+            if not hits:
+                self._log(f"SMB scan on GP{scl}/GP{sda}: no I2C devices responded (0x08–0x77).")
+            else:
+                parts = []
+                for a7 in hits:
+                    tag = " [DBGR]" if a7 in (0x5A, 0x35, 0x79) else ""
+                    parts.append(f"0x{a7:02X}(8b:0x{a7 << 1:02X}){tag}")
+                self._log(f"SMB scan on GP{scl}/GP{sda}: " + ", ".join(parts))
+
+        self._run_bg(job, done)
+
     def _inspect_pins(self) -> None:
         if not self.client:
             return
         try:
             st = self.client.get_pin_states()
+            if st.transport == TRANSPORT_SMB:
+                smb_lvls = st.smb_levels()
+                parts = [
+                    f"{sig}(GP{pin})={lvl}"
+                    for sig, (pin, lvl) in smb_lvls.items()
+                    if pin is not None
+                ]
+                self._log(f"SMB pin levels (armed={st.armed}): " + ("  ".join(parts) if parts else "unassigned"))
+                return
             levels = st.signal_levels()
             parts = []
             for idx, sig in enumerate(SIGNAL_NAMES):
@@ -1148,13 +1525,13 @@ class MainWindow(Adw.ApplicationWindow):
     def _probe_chip(self) -> None:
         if not self.client:
             return
-        pm = self._build_pinmap_from_ui()
+        tcfg = self._snapshot_transport()
         ext_spi = TARGET_MODES[self.target_dd.get_selected()][1]
         client = self.client
 
         def job() -> ChipInfo:
-            self._emit_log("Arming pinmap and probing ITE EC via DBGR/EPP…")
-            client.set_pinmap(pm)
+            self._emit_log(f"Probing ITE EC via DBGR/{tcfg[0].upper()}…")
+            self._prepare_transport(client, tcfg)
             return IteDbgr(client).probe(external_spi=ext_spi)
 
         def done(chip: ChipInfo) -> None:
@@ -1218,14 +1595,14 @@ class MainWindow(Adw.ApplicationWindow):
             if not gfile or not gfile.get_path():
                 return
             out_path = Path(gfile.get_path())
-            pm = self._build_pinmap_from_ui()
+            tcfg = self._snapshot_transport()
             ext_spi = TARGET_MODES[self.target_dd.get_selected()][1]
             req_size = FLASH_SIZES[self.size_dd.get_selected()][1]
             client = self.client
             assert client is not None
 
             def job():
-                client.set_pinmap(pm)
+                self._prepare_transport(client, tcfg)
                 dbgr = IteDbgr(client)
                 chip = dbgr.probe(external_spi=ext_spi)
                 size = req_size if req_size > 0 else chip.default_size
@@ -1268,12 +1645,12 @@ class MainWindow(Adw.ApplicationWindow):
         do_backup = self.backup_chk.get_active()
 
         def _confirmed():
-            pm = self._build_pinmap_from_ui()
+            tcfg = self._snapshot_transport()
             client = self.client
             assert client is not None
 
             def job():
-                client.set_pinmap(pm)
+                self._prepare_transport(client, tcfg)
                 dbgr = IteDbgr(client)
                 chip = dbgr.probe(external_spi=ext_spi)
                 self._emit_log(
@@ -1391,13 +1768,13 @@ class MainWindow(Adw.ApplicationWindow):
     def _pd_scan_bus(self) -> None:
         if not self.client:
             return
-        pm = self._build_pinmap_from_ui()
+        tcfg = self._snapshot_transport()
         clk = PD_CLOCKS[self.pd_clk_dd.get_selected()][1]
         client = self.client
 
         def job():
-            self._emit_log("Arming pinmap and scanning EC SMBus/I2C channels 0–5…")
-            client.set_pinmap(pm)
+            self._emit_log(f"Scanning EC SMBus/I2C channels 0–5 via DBGR/{tcfg[0].upper()}…")
+            self._prepare_transport(client, tcfg)
             dbgr = IteDbgr(client)
             ec_id, _ = dbgr.read_chip_id()
             bridge = EcI2cBridge(dbgr)
@@ -1454,7 +1831,7 @@ class MainWindow(Adw.ApplicationWindow):
         if addr8 is None:
             self._show_alert("Invalid I2C Address", "Enter an even 8-bit hex address (0x10..0xEE), e.g. 0x80.")
             return
-        pm = self._build_pinmap_from_ui()
+        tcfg = self._snapshot_transport()
         ch = PD_CHANNELS[self.pd_ch_dd.get_selected()][1]
         clk = PD_CLOCKS[self.pd_clk_dd.get_selected()][1]
         do_reset = self.pd_reset_chk.get_active()
@@ -1462,7 +1839,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         def job() -> PdChipInfo:
             self._emit_log(f"Probing ITE PD IC on EC Ch {ch}, 8-bit addr 0x{addr8:02X}…")
-            client.set_pinmap(pm)
+            self._prepare_transport(client, tcfg)
             bridge = EcI2cBridge(IteDbgr(client))
             pd = ItePdProgrammer(bridge, ch, addr8, clock_khz=clk)
             return pd.probe(read_signature=True, reset_after=do_reset, log=self._emit_log)
@@ -1527,7 +1904,7 @@ class MainWindow(Adw.ApplicationWindow):
             if not gfile or not gfile.get_path():
                 return
             out_path = Path(gfile.get_path())
-            pm = self._build_pinmap_from_ui()
+            tcfg = self._snapshot_transport()
             clk = PD_CLOCKS[self.pd_clk_dd.get_selected()][1]
             req_size = PD_FLASH_SIZES[self.pd_size_dd.get_selected()][1]
             do_reset = self.pd_reset_chk.get_active()
@@ -1535,7 +1912,7 @@ class MainWindow(Adw.ApplicationWindow):
             assert client is not None
 
             def job():
-                client.set_pinmap(pm)
+                self._prepare_transport(client, tcfg)
                 bridge = EcI2cBridge(IteDbgr(client))
                 pd = ItePdProgrammer(bridge, ch, addr8, clock_khz=clk)
                 t0 = time.monotonic()
@@ -1596,12 +1973,12 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
         def _confirmed():
-            pm = self._build_pinmap_from_ui()
+            tcfg = self._snapshot_transport()
             client = self.client
             assert client is not None
 
             def job():
-                client.set_pinmap(pm)
+                self._prepare_transport(client, tcfg)
                 bridge = EcI2cBridge(IteDbgr(client))
                 pd = ItePdProgrammer(bridge, ch, addr8, clock_khz=clk)
 

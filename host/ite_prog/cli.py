@@ -12,7 +12,62 @@ from typing import Dict
 from .dbgr import IteDbgr
 from .pd import EcI2cBridge, ItePdProgrammer, SMBUS_CHANNELS
 from .pinmap import PinMap, SIGNAL_NAMES
-from .protocol import Rp2040Client, list_serial_devices
+from .protocol import (
+    ProtocolError,
+    Rp2040Client,
+    TRANSPORT_SMB,
+    list_serial_devices,
+)
+
+
+def _parse_gpio_arg(val: str) -> int:
+    clean = val.strip().upper().removeprefix("GPIO").removeprefix("GP")
+    gpio = int(clean, 10)
+    if not (0 <= gpio <= 29):
+        raise SystemExit(f"Invalid GPIO pin {val!r}; expected GP0..GP29")
+    return gpio
+
+
+def _use_smb_transport(args: argparse.Namespace) -> bool:
+    if args.transport == "smb":
+        return True
+    if args.transport == "epp":
+        return False
+    return args.smb_scl is not None or args.smb_sda is not None
+
+
+def _ensure_smb_ready(client: Rp2040Client, args: argparse.Namespace, wake: bool = True) -> None:
+    if args.smb_scl is not None or args.smb_sda is not None:
+        if args.smb_scl is None or args.smb_sda is None:
+            raise SystemExit("Both --smb-scl and --smb-sda must be specified for DBGR/SMB mode")
+        scl = _parse_gpio_arg(args.smb_scl)
+        sda = _parse_gpio_arg(args.smb_sda)
+        client.set_smb_pins(
+            scl,
+            sda,
+            freq_khz=args.smb_freq,
+            timeout_ms=args.timeout_ms or 50,
+            internal_pullup=not args.smb_no_pullup,
+        )
+    if wake and not args.no_wake:
+        # Check if EC is already awake in DBGR/SMB before sending another wake waveform
+        already_awake = False
+        try:
+            cid, _ = IteDbgr(client).read_chip_id()
+            if cid not in (0x0000, 0xFFFF):
+                already_awake = True
+        except ProtocolError:
+            pass
+        if not already_awake:
+            # Try 100/200 kHz (1.25 us step, i2ite) first, then 50/100 kHz (2.5 us step, iteflash)
+            for step_qtr in (5, 10):
+                client.smb_wake(args.smb_wake_ms, step_qtr_us=step_qtr)
+                try:
+                    cid, _ = IteDbgr(client).read_chip_id()
+                    if cid not in (0x0000, 0xFFFF):
+                        break
+                except ProtocolError:
+                    continue
 
 
 def _parse_pinmap(args: argparse.Namespace) -> PinMap:
@@ -66,14 +121,45 @@ def main(argv: list[str] | None = None) -> int:
         description="RP2040 ITE EC DBGR/KBS (EPP) Programmer CLI",
     )
     parser.add_argument("-p", "--port", help="Serial port (auto-detected if omitted)")
-    parser.add_argument("-m", "--pinmap", help="Path to JSON pinmap profile")
+    parser.add_argument(
+        "-t",
+        "--transport",
+        choices=["epp", "smb"],
+        help="DBGR transport: 'epp' (15-pin KBS) or 'smb' (2-wire I2C/SMBus); auto-inferred from flags",
+    )
+    parser.add_argument("-m", "--pinmap", help="Path to JSON pinmap profile (DBGR/EPP)")
     parser.add_argument(
         "--pin",
         action="append",
-        help="Inline GPIO mapping GPx=SIGNAL (repeatable, e.g. --pin GP1=KSO6)",
+        help="Inline GPIO mapping GPx=SIGNAL for DBGR/EPP (repeatable, e.g. --pin GP1=KSO6)",
+    )
+    parser.add_argument("--smb-scl", help="RP2040 GPIO for DBGR/SMB SCL (any GP0..GP29, e.g. GP16)")
+    parser.add_argument("--smb-sda", help="RP2040 GPIO for DBGR/SMB SDA (any GP0..GP29, e.g. GP17)")
+    parser.add_argument(
+        "--smb-freq",
+        type=int,
+        choices=[50, 100, 400],
+        default=400,
+        help="DBGR/SMB I2C clock frequency in kHz (default: 400)",
+    )
+    parser.add_argument(
+        "--smb-wake-ms",
+        type=int,
+        default=50,
+        help="DBGR/SMB activation waveform duration in ms (default: 50)",
+    )
+    parser.add_argument(
+        "--smb-no-pullup",
+        action="store_true",
+        help="Disable RP2040 weak internal pull-ups on SCL/SDA (recommended for 1.8 V buses)",
+    )
+    parser.add_argument(
+        "--no-wake",
+        action="store_true",
+        help="Skip auto-sending the DBGR/SMB wake waveform before probe/dump/flash",
     )
     parser.add_argument("--delay-us", type=int, help="EPP setup/hold delay in microseconds")
-    parser.add_argument("--timeout-ms", type=int, help="EPP nWait timeout in milliseconds")
+    parser.add_argument("--timeout-ms", type=int, help="EPP nWait / SMB clock-stretch timeout in ms")
     parser.add_argument(
         "--external-spi",
         action="store_true",
@@ -83,10 +169,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list-ports", help="List available serial ports")
     sub.add_parser("ping", help="Ping the RP2040 programmer")
-    sub.add_parser("arm", help="Apply pinmap and leave pins armed (asserts KSI4/KSI5 strap)")
+    sub.add_parser("arm", help="Apply EPP pinmap or SMB pins and leave them armed")
+    sub.add_parser("smb-wake", help="Arm SMB pins (if provided) and emit the ITE DBGR/SMB wake waveform")
+    sub.add_parser("smb-scan", help="Scan 7-bit I2C addresses directly on the RP2040 SMB pins")
     sub.add_parser("release", help="Release all mapped RP2040 GPIOs back to Hi-Z")
-    sub.add_parser("pins", help="Arm pinmap (if provided) and print live logic levels")
-    sub.add_parser("probe", help="Arm pinmap and identify connected ITE EC & flash JEDEC ID")
+    sub.add_parser("pins", help="Arm pins (if provided) and print live logic levels")
+    sub.add_parser("probe", help="Identify connected ITE EC & flash JEDEC ID (EPP or SMB)")
 
     p_dump = sub.add_parser("dump", help="Dump firmware from ITE EC flash")
     p_dump.add_argument("output", help="Output binary file path")
@@ -193,7 +281,10 @@ def main(argv: list[str] | None = None) -> int:
     with Rp2040Client(port) as client:
         info = client.ping()
         if args.cmd == "ping":
-            print(f"Connected to {port}: {info.firmware_id} (max_chunk={info.max_chunk}, armed={info.armed})")
+            print(
+                f"Connected to {port}: {info.firmware_id} "
+                f"(max_chunk={info.max_chunk}, armed={info.armed}, transport={info.transport_name})"
+            )
             return 0
 
         if args.cmd == "release":
@@ -206,28 +297,74 @@ def main(argv: list[str] | None = None) -> int:
             print("RP2040 rebooting into BOOTSEL mode.")
             return 0
 
+        use_smb = _use_smb_transport(args)
+
         if args.cmd == "arm":
-            pm = _parse_pinmap(args)
-            client.set_pinmap(pm)
-            print("Pinmap applied and ISP strap asserted (KSI4=0, KSI5=0, KSI0..3=1).")
+            if use_smb:
+                _ensure_smb_ready(client, args, wake=False)
+                print(
+                    f"DBGR/SMB armed (SCL={args.smb_scl}, SDA={args.smb_sda}, "
+                    f"{args.smb_freq} kHz, pullup={not args.smb_no_pullup})."
+                )
+            else:
+                pm = _parse_pinmap(args)
+                client.set_pinmap(pm)
+                print("DBGR/EPP pinmap applied and ISP strap asserted (KSI4=0, KSI5=0, KSI0..3=1).")
+            return 0
+
+        if args.cmd == "smb-wake":
+            if args.smb_scl is not None or args.smb_sda is not None:
+                _ensure_smb_ready(client, args, wake=False)
+            client.smb_wake(args.smb_wake_ms)
+            print(f"Sent DBGR/SMB activation waveform ({args.smb_wake_ms} ms).")
+            return 0
+
+        if args.cmd == "smb-scan":
+            if args.smb_scl is not None or args.smb_sda is not None:
+                _ensure_smb_ready(client, args, wake=False)
+            hits = client.smb_scan()
+            if not hits:
+                print("No I2C devices responded on RP2040 SMB pins (0x08..0x77).")
+            else:
+                print(f"Found {len(hits)} I2C device(s) on RP2040 SMB pins:")
+                for a7 in hits:
+                    note = ""
+                    if a7 in (0x5A, 0x35, 0x79):
+                        note = "  <-- ITE DBGR/SMB"
+                    elif a7 == 0x09:
+                        note = "  <-- Smart Battery Charger"
+                    elif a7 == 0x0B:
+                        note = "  <-- Smart Battery"
+                    print(f"  7-bit 0x{a7:02X} (8-bit 0x{a7 << 1:02X}){note}")
             return 0
 
         if args.cmd == "pins":
-            if args.pinmap or args.pin:
+            if use_smb and (args.smb_scl is not None or args.smb_sda is not None):
+                _ensure_smb_ready(client, args, wake=False)
+            elif args.pinmap or args.pin:
                 client.set_pinmap(_parse_pinmap(args))
             st = client.get_pin_states()
-            print(f"Armed: {st.armed} | GPIO_IN=0x{st.gpio_mask:08X}")
-            levels = st.signal_levels()
-            for idx, sig in enumerate(SIGNAL_NAMES):
-                pin = st.raw_pinmap[idx]
-                if pin <= 29:
-                    print(f"  {sig:5s} (GP{pin:02d}): {levels[sig]}")
-                else:
-                    print(f"  {sig:5s} (----): unassigned")
+            print(f"Armed: {st.armed} | Transport: {st.transport} | GPIO_IN=0x{st.gpio_mask:08X}")
+            if st.transport == TRANSPORT_SMB:
+                for sig, (pin, lvl) in st.smb_levels().items():
+                    if pin is not None:
+                        print(f"  {sig:5s} (GP{pin:02d}): {lvl}")
+                    else:
+                        print(f"  {sig:5s} (----): unassigned")
+            else:
+                levels = st.signal_levels()
+                for idx, sig in enumerate(SIGNAL_NAMES):
+                    pin = st.raw_pinmap[idx]
+                    if pin <= 29:
+                        print(f"  {sig:5s} (GP{pin:02d}): {levels[sig]}")
+                    else:
+                        print(f"  {sig:5s} (----): unassigned")
             return 0
 
-        # Commands requiring armed pinmap
-        if args.pinmap or args.pin:
+        # Commands requiring armed EPP or SMB transport
+        if use_smb or info.transport == TRANSPORT_SMB:
+            _ensure_smb_ready(client, args, wake=True)
+        elif args.pinmap or args.pin:
             pm = _parse_pinmap(args)
             client.set_pinmap(pm)
 

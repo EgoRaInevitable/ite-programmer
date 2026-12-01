@@ -110,6 +110,11 @@ class IteDbgr:
     def ec_reset(self) -> None:
         self.client.dbgr_write_reg(REG_BREAK, 0x80)
 
+    def disable_watchdog(self) -> None:
+        """Disable the EC internal watchdog timer (ETWCTRL 0x1F05 = 0x30) for hot-plug safety."""
+        ecms_3byte = self.detect_ecms_3byte()
+        self.write_xram_byte(0x1F05, 0x30, ecms_3byte=ecms_3byte)
+
     # --- Follow Mode SPI Bus ---
 
     def _set_ecindar(self, addr32: int) -> None:
@@ -321,6 +326,12 @@ class IteDbgr:
         if use_aai and (rom_len % 2 != 0):
             image = image + b"\xFF"
             rom_len = len(image)
+
+        # Disable EC internal watchdog so hot-plugged DBGR/SMB flashing cannot be interrupted
+        try:
+            self.disable_watchdog()
+        except ProtocolError:
+            pass
 
         # Read existing flash first so we can skip unchanged/erased sectors
         _log(f"Reading current flash ({rom_len} bytes) before erase...")

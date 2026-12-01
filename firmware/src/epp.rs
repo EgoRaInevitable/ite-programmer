@@ -5,6 +5,8 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
+use crate::smb::{SmbEngine, DBGR_SMB_CMD_ADDR, DBGR_SMB_DATA_ADDR};
+
 // RP2040 peripheral register addresses
 const SIO_BASE: usize = 0xD000_0000;
 const SIO_GPIO_IN: *const u32 = (SIO_BASE + 0x004) as *const u32;
@@ -69,6 +71,18 @@ pub enum EppError {
     I2cBusError = 0x09,
     I2cTimeout = 0x0A,
     I2cBadChannel = 0x0B,
+    SmbAddrNack = 0x0C,
+    SmbDataNack = 0x0D,
+    SmbClockStretchTimeout = 0x0E,
+    SmbBusStuck = 0x0F,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Transport {
+    None = 0,
+    Epp = 1,
+    Smb = 2,
 }
 
 #[derive(Copy, Clone)]
@@ -261,7 +275,9 @@ fn release_gpio_hiz(pin: u8) {
 
 pub struct EppEngine {
     pub armed: bool,
+    pub transport: Transport,
     pub pinmap: PinMap,
+    pub smb: SmbEngine,
     pub delay_us: u8,
     pub timeout_us: u32,
     data_mask: u32,
@@ -277,7 +293,9 @@ impl EppEngine {
     pub const fn new() -> Self {
         Self {
             armed: false,
+            transport: Transport::None,
             pinmap: PinMap::empty(),
+            smb: SmbEngine::new(),
             delay_us: 1,
             timeout_us: 50_000,
             data_mask: 0,
@@ -290,15 +308,25 @@ impl EppEngine {
         }
     }
 
+    pub fn uses_gpio(&self, gpio: u8) -> bool {
+        match self.transport {
+            Transport::Epp => self.armed && self.pinmap.uses_gpio(gpio),
+            Transport::Smb => self.smb.uses_gpio(gpio),
+            Transport::None => false,
+        }
+    }
+
     pub fn release_all(&mut self) {
-        if self.armed {
+        if self.transport == Transport::Epp && self.armed {
             for &pin in &self.pinmap.to_bytes() {
                 if pin != PIN_UNUSED {
                     release_gpio_hiz(pin);
                 }
             }
         }
+        self.smb.release();
         self.armed = false;
+        self.transport = Transport::None;
         self.pinmap = PinMap::empty();
         self.data_mask = 0;
         self.data_bits = [0; 8];
@@ -307,6 +335,56 @@ impl EppEngine {
         self.data_n_mask = 0;
         self.init_n_mask = 0;
         self.addr_n_mask = 0;
+    }
+
+    /// Arm DBGR/SMB (2-wire open-drain I2C) on any two RP2040 GPIOs (GP0..GP29).
+    pub fn arm_smb(
+        &mut self,
+        scl_gpio: u8,
+        sda_gpio: u8,
+        freq_khz: u16,
+        timeout_ms: u16,
+        internal_pullup: bool,
+    ) -> Result<(), EppError> {
+        self.release_all();
+        self.smb
+            .arm(scl_gpio, sda_gpio, freq_khz, timeout_ms, internal_pullup)?;
+        self.armed = true;
+        self.transport = Transport::Smb;
+        Ok(())
+    }
+
+    pub fn smb_wake(
+        &self,
+        duration_ms: u16,
+        step_qtr_us: u8,
+        push_pull: bool,
+    ) -> Result<(), EppError> {
+        if !self.armed || self.transport != Transport::Smb {
+            return Err(EppError::NotArmed);
+        }
+        self.smb
+            .send_wake_waveform(duration_ms, step_qtr_us, push_pull)
+    }
+
+    pub fn smb_scan(&self, out: &mut [u8]) -> Result<usize, EppError> {
+        if !self.armed || self.transport != Transport::Smb {
+            return Err(EppError::NotArmed);
+        }
+        self.smb.scan_bus(out)
+    }
+
+    pub fn pin_state_bytes(&self) -> [u8; 15] {
+        match self.transport {
+            Transport::Epp => self.pinmap.to_bytes(),
+            Transport::Smb => {
+                let mut b = [PIN_UNUSED; 15];
+                b[0] = self.smb.scl_gpio;
+                b[1] = self.smb.sda_gpio;
+                b
+            }
+            Transport::None => [PIN_UNUSED; 15],
+        }
     }
 
     /// Configure and arm all 15 signals, asserting the ITE DBGR/EPP entry strap:
@@ -374,11 +452,12 @@ impl EppEngine {
         }
 
         self.armed = true;
+        self.transport = Transport::Epp;
         Ok(())
     }
 
     pub fn pulse_init(&self, duration_us: u16) -> Result<(), EppError> {
-        if !self.armed {
+        if !self.armed || self.transport != Transport::Epp {
             return Err(EppError::NotArmed);
         }
         if self.init_n_mask != 0 {
@@ -551,16 +630,49 @@ impl EppEngine {
         Ok(())
     }
 
+    // --- Unified DBGR Transport Dispatch (DBGR/EPP or DBGR/SMB) ---
+
+    pub fn dbgr_addr_write(&self, reg: u8) -> Result<(), EppError> {
+        match self.transport {
+            Transport::Epp => self.epp_write(true, &[reg]),
+            Transport::Smb => self.smb.i2c_write(DBGR_SMB_CMD_ADDR, &[reg]),
+            Transport::None => Err(EppError::NotArmed),
+        }
+    }
+
+    pub fn dbgr_data_write(&self, data: &[u8]) -> Result<(), EppError> {
+        match self.transport {
+            Transport::Epp => self.epp_write(false, data),
+            Transport::Smb => {
+                // ITE's DBGR/SMB 0x35 slave only latches 1 write byte per I2C transaction
+                // (whereas reads from 0x35 support arbitrary multi-byte bursts).
+                for &b in data {
+                    self.smb.i2c_write(DBGR_SMB_DATA_ADDR, &[b])?;
+                }
+                Ok(())
+            }
+            Transport::None => Err(EppError::NotArmed),
+        }
+    }
+
+    pub fn dbgr_data_read(&self, out: &mut [u8]) -> Result<(), EppError> {
+        match self.transport {
+            Transport::Epp => self.epp_read(false, out),
+            Transport::Smb => self.smb.i2c_read(DBGR_SMB_DATA_ADDR, out),
+            Transport::None => Err(EppError::NotArmed),
+        }
+    }
+
     pub fn dbgr_read_reg(&self, reg: u8) -> Result<u8, EppError> {
-        self.epp_write(true, &[reg])?;
+        self.dbgr_addr_write(reg)?;
         let mut val = [0u8; 1];
-        self.epp_read(false, &mut val)?;
+        self.dbgr_data_read(&mut val)?;
         Ok(val[0])
     }
 
     pub fn dbgr_write_reg(&self, reg: u8, val: u8) -> Result<(), EppError> {
-        self.epp_write(true, &[reg])?;
-        self.epp_write(false, &[val])
+        self.dbgr_addr_write(reg)?;
+        self.dbgr_data_write(&[val])
     }
 
     // --- Follow-mode SPI helpers (assumes ECINDAR3/2/0 already configured) ---
@@ -572,14 +684,14 @@ impl EppEngine {
 
     fn spi_follow_write(&self, data: &[u8]) -> Result<(), EppError> {
         self.dbgr_write_reg(DBGR_ECINDAR1, FOLLOW_SPI_DATA)?;
-        self.epp_write(true, &[DBGR_ECINDDR])?;
-        self.epp_write(false, data)
+        self.dbgr_addr_write(DBGR_ECINDDR)?;
+        self.dbgr_data_write(data)
     }
 
     fn spi_follow_read(&self, out: &mut [u8]) -> Result<(), EppError> {
         self.dbgr_write_reg(DBGR_ECINDAR1, FOLLOW_SPI_DATA)?;
-        self.epp_write(true, &[DBGR_ECINDDR])?;
-        self.epp_read(false, out)
+        self.dbgr_addr_write(DBGR_ECINDDR)?;
+        self.dbgr_data_read(out)
     }
 
     fn spi_follow_poll_busy(&self, max_wait_ms: u32) -> Result<(), EppError> {
@@ -644,7 +756,7 @@ impl EppEngine {
         let hdr = [0x02, addr[0], addr[1], addr[2]];
         self.spi_follow_write(&hdr)?;
         // Continue writing payload bytes to ECINDDR without toggling CS
-        self.epp_write(false, data)?;
+        self.dbgr_data_write(data)?;
 
         // CS high commits the page write
         self.spi_follow_cs_high()?;
